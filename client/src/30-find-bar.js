@@ -66,6 +66,8 @@ Object.assign(DCS.zh, {
   'find.expandedFallback': '命中位于折叠内容中，已定位到所在步骤，展开后可见',
   'find.toolFallback': '命中位于工具输出中，已定位到相关工具调用；完整输出可在「查看」中打开',
   'find.historyUnavailable': '当前无法读取会话历史',
+  'find.historyViewPending': '等待聊天视图更新。若提示持续出现，请重新打开聊天视图。',
+  'find.foldedUnavailable': '命中仍在折叠内容中，请展开后查看。',
   'find.historyRetry': '暂时无法加载到目标位置，请重试',
 });
 
@@ -78,6 +80,8 @@ Object.assign(DCS.en, {
   'find.expandedFallback': 'The match is inside collapsed content; landed on its step — expand it to see the text',
   'find.toolFallback': 'The hit is inside tool output; landed on the related tool call — open “View” for the full output',
   'find.historyUnavailable': 'Conversation history is currently unavailable',
+  'find.historyViewPending': 'Waiting for the chat view to update. Reopen the chat view if this persists.',
+  'find.foldedUnavailable': 'The match is still folded. Expand the content to view it.',
   'find.historyRetry': 'Could not load the target position. Try again.',
 });
 
@@ -704,7 +708,8 @@ DCS.startFindBar = function startFindBar(ctx) {
    * rendered rows.
    */
   function mountedFlow(sessionId) {
-    const candidates = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR));
+    const candidates = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR))
+      .filter((element) => !element.parentElement?.closest(FIND_FLOW_SELECTOR));
     const scoped = candidates.filter((element) => element.closest('[data-conversation-session]'));
     const flows = scoped.length > 0
       ? scoped.filter((element) => element.closest('[data-conversation-session]').getAttribute('data-conversation-session') === sessionId)
@@ -1277,9 +1282,10 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (getState().status === 'jumping') return currentRecords;
     const state = getState();
     const queryText = normalizeQueryText(state.query);
-    if (historyIsHidden(dcsReadSessionHistory(ctx, currentSessionId()))) {
+    const historyMessage = historyViewMessage();
+    if (historyMessage) {
       dropHistoryMatches();
-      patchState({ message: 'find.historyUnavailable', messageParams: null });
+      patchState({ message: historyMessage, messageParams: null });
       return currentRecords;
     }
     if (queryText === '') {
@@ -1479,6 +1485,13 @@ DCS.startFindBar = function startFindBar(ctx) {
     return history.snapshot !== undefined && history.availability === 'unavailable';
   }
 
+  function historyViewMessage() {
+    const history = dcsReadSessionHistory(ctx, currentSessionId());
+    if (historyIsHidden(history)) return 'find.historyUnavailable';
+    if (!activeFlow() && historyDom.get(history.binding)?.blocked.size) return 'find.historyViewPending';
+    return '';
+  }
+
   function dropHistoryMatches() {
     currentRecords = [];
     clearHighlights();
@@ -1512,8 +1525,9 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (activeJump?.history && activeJump.sessionId !== sessionId) {
       cancelActiveJump({ silent: true });
     }
-    if (hidden && getState().status !== 'jumping' && getState().message !== 'find.historyUnavailable') {
-      patchState({ message: 'find.historyUnavailable', messageParams: null });
+    if (getState().status !== 'jumping') {
+      const message = historyViewMessage();
+      if (message && getState().message !== message) patchState({ message, messageParams: null });
     }
     if (!hidden && (sessionChanged || epochChanged || wasHidden)) scheduleRescan(0);
   }
@@ -1726,8 +1740,14 @@ DCS.startFindBar = function startFindBar(ctx) {
       const readingSeq = node?.readingSeq ?? node?.anchorSeq;
       return node?.anchorSeq === token.targetSeq && seq !== undefined && readingSeq === Number(seq);
     };
-    const exact = pickBestRow(rows.filter((row) => rowHasTarget(row) && DCS.dom.isRendered(row)
-      && (rowKindScore(row, hit.kind) > 0 || hit.surface === 'log-only')), hit.kind);
+    const targetRows = rows.filter((row) => row.isConnected && rowHasTarget(row)
+      && (rowKindScore(row, hit.kind) > 0 || hit.surface === 'log-only'));
+    const fragments = hit.kind === 'thinking'
+      ? targetRows.filter((row) => row.dataset.chatGroupPart === 'reasoning') : [];
+    const candidates = fragments.length > 0 ? fragments : targetRows.filter((row) => row.dataset.chatGroupPart !== 'reasoning');
+    const folded = candidates.find((row) => row.closest('[hidden="until-found"]') && row.childNodes.length > 0);
+    if (folded) return { row: folded, matched: false, folded: true, rowHasTarget };
+    const exact = pickBestRow(candidates.filter((row) => DCS.dom.isRendered(row)), hit.kind);
     if (exact) {
       const needles = orderedNeedles(needleSet).concat(normalizeForMatch(normalizeQueryText(getState().query)));
       const matched = needles.some((needle) => rowTextIncludes(exact, needle, hit.caseSensitive === true));
@@ -1827,6 +1847,10 @@ DCS.startFindBar = function startFindBar(ctx) {
         }
         if (coverage === 'covered') {
           const next = trackTargetRow(hit, needleSet, token, history);
+          if (next?.folded) {
+            finish({ ok: true, ...next });
+            return;
+          }
           if (tracked?.row !== next?.row) landedAt = 0;
           tracked = next;
         } else if (coverage === 'exhausted' || coverage === 'unsupported') {
@@ -2265,7 +2289,8 @@ DCS.startFindBar = function startFindBar(ctx) {
    * token is checked before every step so cancel/close stops it immediately.
    * @returns `{ row, matched: true }` or null.
    */
-  async function expandCollapsedTarget(hit, token, needleSet, lookAlikeRow) {
+  async function expandCollapsedTarget(hit, token, needleSet, lookAlikeRow, findExpanded) {
+    const locate = findExpanded ?? (() => locateExpandedTarget(hit, needleSet, lookAlikeRow));
     if (turnRowsIncludingHidden(hit).length === 0) return null;
     const deadline = Date.now() + FIND_EXPAND_BUDGET_MS;
     const clicked = new WeakSet();
@@ -2276,11 +2301,11 @@ DCS.startFindBar = function startFindBar(ctx) {
         // No untouched switch left. The fold may still be animating/settling
         // (or a click already revealed the text): give it one grace window
         // before declaring the expand step a failure.
-        const immediate = locateExpandedTarget(hit, needleSet, lookAlikeRow);
+        const immediate = locate();
         if (immediate) return immediate;
         await sleep(FIND_EXPAND_SETTLE_MS);
         if (!tokenActive(token) || Date.now() >= deadline) return null;
-        return locateExpandedTarget(hit, needleSet, lookAlikeRow);
+        return locate();
       }
       const candidate = candidates[0];
       clicked.add(candidate.button);
@@ -2296,10 +2321,39 @@ DCS.startFindBar = function startFindBar(ctx) {
       }
       await sleep(FIND_EXPAND_SETTLE_MS);
       if (!tokenActive(token) || Date.now() >= deadline) return null;
-      const resolved = locateExpandedTarget(hit, needleSet, lookAlikeRow);
+      const resolved = locate();
       if (resolved) return resolved;
     }
     return null;
+  }
+
+  async function expandExactFold(hit, token, needleSet, target) {
+    const locate = () => {
+      const flow = activeFlow();
+      const needles = orderedNeedles(needleSet);
+      const query = normalizeForMatch(normalizeQueryText(getState().query));
+      if (needles.length === 0 || target.row.dataset.chatGroupPart === 'reasoning') needles.push(query);
+      const rows = Array.from(flow?.querySelectorAll(FIND_ROW_SELECTOR) ?? []);
+      const row = rows.find((candidate) => candidate.dataset.chatAnchorKey === target.row.dataset.chatAnchorKey
+        && target.rowHasTarget(candidate)
+        && DCS.dom.isRendered(candidate)
+        && needles.some((needle) => rowTextIncludes(candidate, needle, hit.caseSensitive === true)));
+      return row ? { row, matched: true } : null;
+    };
+    const expanded = await expandCollapsedTarget(hit, token, needleSet, target.row, locate);
+    if (expanded) return { ok: true, ...expanded, expanded: true };
+    if (!tokenActive(token)) return { ok: false, reason: 'cancelled' };
+    const flow = activeFlow();
+    const rows = Array.from(flow?.querySelectorAll(FIND_ROW_SELECTOR) ?? []);
+    // A preview can be a visible ancestor group or another fragment of the
+    // same Node, but never a different message with coincidentally similar text.
+    const visible = rows.filter(DCS.dom.isRendered);
+    const preview = pickDeepest(visible.filter((row) => row === target.row || row.contains(target.row)))
+      ?? visible.find((row) => target.row.dataset.chatNodeKey !== undefined
+        && row.dataset.chatNodeKey === target.row.dataset.chatNodeKey);
+    return preview
+      ? { ok: true, row: preview, matched: false, expandFailed: true, suppressCurrentMatch: true, fallbackKey: fallbackMessageKey(hit) }
+      : { ok: false, reason: 'folded', fallbackKey: 'find.foldedUnavailable' };
   }
 
   /**
@@ -2316,6 +2370,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (coverage !== 'covered' || !baseResult?.ok || !activeFlow()) {
       return { ok: false, reason: baseResult?.reason ?? coverage };
     }
+    if (baseResult.folded) return expandExactFold(hit, token, needleSet, baseResult);
     const baseMatched = Boolean(baseResult && baseResult.ok && baseResult.matched);
     const baseRow = baseResult && baseResult.ok ? baseResult.row : null;
     const contextNeedles = (needleSet && needleSet.context) || [];
@@ -2471,8 +2526,13 @@ DCS.startFindBar = function startFindBar(ctx) {
       }));
       rescan({ scroll: false });
       if (yielded) return; // the user scrolled or started typing: just yield
-      if (reason === 'unavailable' || reason === 'invalidated') {
-        showToast({ text: t('find.historyUnavailable'), tone: 'error' });
+      const historyMessage = historyViewMessage();
+      if (historyMessage || reason === 'unavailable' || reason === 'invalidated') {
+        showToast({ text: t(historyMessage || 'find.historyUnavailable'), tone: 'error' });
+      } else if (reason === 'folded') {
+        patchState({ message: result.fallbackKey, messageParams: null, currentIndex: -1 });
+        paintHighlights(currentRecords, null);
+        showToast({ text: t(result.fallbackKey), tone: 'info' });
       } else if (token.loadResult?.error) {
         showToast({ text: t('find.failed', { message: errorText(token.loadResult.error) }), tone: 'error' });
       } else if (['error', 'no-progress', 'busy', 'cached', 'not-ready', 'older', 'ahead', 'timeout'].includes(reason)) {
@@ -2501,6 +2561,10 @@ DCS.startFindBar = function startFindBar(ctx) {
     const fallbackKey = result.fallbackKey || fallbackMessageKey(hit);
     const usedFallback = result.expandFailed === true || result.looseFallback === true;
     let landingIndex = snapshot.currentIndex;
+    if (result.suppressCurrentMatch) {
+      landingIndex = -1;
+      patchState({ currentIndex: -1 });
+    }
     // The query alone is ambiguous ("Let me" in both reasoning and body): pick
     // the match whose neighbourhood carries the context needle instead of the
     // first match of the row.

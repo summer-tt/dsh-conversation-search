@@ -816,10 +816,11 @@ function renderTestRows(document) {
   const owner = document.createElement('div')
   const rect = { top: 80, left: 0, right: 300, bottom: 120, width: 300, height: 40 }
   const rows = []
+  const toggles = []
   owner.setAttribute('data-conversation-session', 's')
   flow.closest = (selector) => selector === '[data-conversation-session]' ? owner : null
   flow.getBoundingClientRect = () => rect
-  flow.querySelectorAll = () => rows
+  flow.querySelectorAll = (selector) => selector === '[aria-expanded="false"]' ? toggles : rows
   flow.contains = (row) => rows.includes(row)
   document.querySelectorAll = (selector) => selector.includes('[data-chat-flow]') ? [flow] : []
   document.createTreeWalker = (row, _kind, filter) => {
@@ -841,12 +842,14 @@ function renderTestRows(document) {
     row.dataset.chatReadingSeq = String(seq)
     row.getClientRects = () => [rect]
     row.getBoundingClientRect = () => rect
+    row.contains = () => false
     row.textContent = text
     row.childNodes.push({ nodeValue: text, parentElement: row })
     rows.unshift(row)
     return row
   }
   append.flow = flow
+  append.toggles = toggles
   return append
 }
 
@@ -895,7 +898,10 @@ test('cached epoch changes suppress stale highlights until the old Chat detaches
   findBar.openFindBar('authorized')
   assert.equal(findBar.getState().matches.length, 1)
   state({ historyEpoch: 2 })
+  assert.equal(findBar.getState().message, 'find.historyViewPending')
+  findBar.closeFindBar()
   findBar.openFindBar('authorized')
+  assert.equal(findBar.getState().message, 'find.historyViewPending')
   assert.equal(findBar.getState().matches.length, 0)
   assert.equal(highlights.has('dcs-find-match'), false)
   assert.equal(highlights.has('dcs-find-current'), false)
@@ -908,6 +914,7 @@ test('cached epoch changes suppress stale highlights until the old Chat detaches
   findBar.openFindBar('authorized')
   assert.equal(findBar.getState().matches.length, 1)
   assert.equal(findBar.getState().matches[0].row, fresh)
+  assert.equal(findBar.getState().message, '')
   state({ historyAvailability: 'unavailable', historyEpoch: 3 })
   assert.equal(findBar.getState().matches.length, 0)
   assert.equal(highlights.has('dcs-find-match'), false)
@@ -1023,3 +1030,47 @@ test('concurrent prepends and same-key Chat updates require a fresh page check',
   const result = await search(({ range }) => ({ status: 'match', match: [range.firstSeq, range.beforeSeq] }))
   assert.deepEqual([...result.match], [40, 100])
 })
+
+for (const expands of [true, false]) {
+  test(`exact folded reasoning ${expands ? 'expands to its own text' : 'falls back to its own preview'}`, async (t) => {
+    const { fake, client, ctx, dom, session, setNode, highlights } = historyFixture({ fastJump: true })
+    const mount = renderTestRows(dom.document)
+    const preview = mount('preview', 110, 'A visible preview contains the repeated phrase')
+    mount('other', 120, 'The repeated phrase appears in another message')
+    const hidden = mount('reasoning', 110, 'An exact unique repeated phrase is hidden here')
+    hidden.dataset.chatGroupPart = 'reasoning'
+    hidden.dataset.chatNodeKey = 'preview'
+    setNode('preview', 110)
+    setNode('other', 120)
+    const fold = dom.document.createElement('div')
+    fold.setAttribute('hidden', 'until-found')
+    hidden.closest = (selector) => selector.startsWith('[hidden') && fold.hasAttribute('hidden') ? fold : null
+    const button = dom.document.createElement('button')
+    button.setAttribute('aria-expanded', 'false')
+    button.closest = (selector) => selector === '[data-chat-turn]' || selector === '[data-chat-anchor-key]' ? preview : null
+    button.getClientRects = () => [{}]
+    let clicks = 0
+    button.click = () => {
+      clicks++
+      if (expands) fold.removeAttribute('hidden')
+    }
+    mount.toggles.push(button)
+    session.loadThrough = () => assert.fail('folded target is already loaded')
+    client.apply(ctx)
+    t.after(() => fake.disposeAll())
+    const bar = client.DCS.findBarApi
+    await bar.jumpToHit({ sessionId: 's', seq: 110, turn: 3, kind: 'thinking',
+      query: 'repeated phrase', snippet: 'An exact unique repeated phrase is hidden here', matchStart: 16, matchLength: 15 })
+    const result = bar.getState()
+    assert.equal(clicks, 1)
+    assert.equal(result.status, 'landed')
+    if (expands) {
+      assert.equal(result.matches[result.currentIndex].row, hidden)
+    } else {
+      assert.equal(result.currentIndex, -1)
+      assert.equal(result.message, 'find.expandedFallback')
+      assert.equal(highlights.has('dcs-find-current'), false)
+      assert.equal(preview.classList.contains('dcs-flash-row'), true)
+    }
+  })
+}
