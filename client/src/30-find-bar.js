@@ -1632,7 +1632,14 @@ DCS.startFindBar = function startFindBar(ctx) {
     });
   }
 
-  async function checkEarlierPage(run, { impact, signal }) {
+  async function checkEarlierPage(run, { after, impact, signal }) {
+    const confirm = (result, rows) => ({
+      ...result,
+      onChecked: () => {
+        run.evidence.rows = rows;
+        checkedWindow = { flow: run.flow, window: after, rows };
+      },
+    });
     if (!impact) return { status: 'unconfirmed', reason: 'render-unsupported' };
     if (impact.changed.length === 0 && impact.stable) {
       // Let the observer deliver mutations queued in the publication tick.
@@ -1646,7 +1653,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         const current = mounted.get(key);
         return current?.row === seat.row && current.revision === seat.revision;
       });
-      return { status: stable ? 'empty' : 'unconfirmed' };
+      return stable ? confirm({ status: 'empty' }, mounted) : { status: 'unconfirmed' };
     }
     if (impact.changed.some((key) => !impact.next.has(key))
       || (impact.regrouped && impact.oldGroups.some((group) => !impact.newGroups.includes(group)))) {
@@ -1740,9 +1747,8 @@ DCS.startFindBar = function startFindBar(ctx) {
         }
         const earlier = found.filter((record) => olderRows.has(record.row)
           || (anchor && record.row === selectedRow && record.rawStart < selectedOffset));
-        if (earlier.length > 0) return { status: 'match', match: earlier.at(-1) };
-        const verified = captureEarlierRows(run.flow);
-        return { status: 'checked', onChecked: () => { run.evidence.rows = verified; } };
+        const result = earlier.length > 0 ? { status: 'match', match: earlier.at(-1) } : { status: 'checked' };
+        return confirm(result, captureEarlierRows(run.flow));
       }
       await waitForEarlierDom(signal);
     }
@@ -1802,7 +1808,6 @@ DCS.startFindBar = function startFindBar(ctx) {
           patchState({ earlierStatus: 'find.earlierContinue' });
           return;
         }
-        checkedWindow = captureCheckedWindow(flow) ?? checkedWindow;
         if (result.status === 'match') {
           const index = currentRecords.findIndex((record) => sameMatch(record, result.match));
           if (index >= 0) setCurrentIndex(index, true);

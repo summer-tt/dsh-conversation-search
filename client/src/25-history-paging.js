@@ -416,6 +416,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
           if (!dcsSamePage(before, after, dcsCapturePage(latest), range, impact)) return finish('continue', { reason: 'unconfirmed' });
           if (result?.status === 'match') {
             checkpoint.window = after;
+            result.onChecked?.();
             return finish('match', { match: result.match });
           }
           if (result?.status === 'error') return finish('error', { error: result.error });

@@ -1471,3 +1471,39 @@ test('plain or stale look-alike Markdown text cannot confirm the published body'
   await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
   assert.equal(requests, 1)
 })
+
+test('continuing after a page budget keeps the checked row evidence for a same-key update', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  let partial
+  session.loadOlder = () => {
+    requests++
+    if (requests < 4) {
+      const seq = 100 - requests * 20
+      const key = 'page-' + requests
+      const text = 'No match in page ' + requests
+      const row = mount(key, seq, text)
+      setNode(key, seq, text)
+      publishPage(seq)
+      if (requests === 3) partial = row
+      return
+    }
+    assert.equal(requests, 4)
+    partial.dataset.chatReadingSeq = '20'
+    partial.childNodes[0].nodeValue = 'Updated needle'
+    setNode('page-3', 20, 'Updated needle')
+    publishPage(20)
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  assert.equal(requests, 3)
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'page-3')
+  assert.equal(requests, 4)
+})
