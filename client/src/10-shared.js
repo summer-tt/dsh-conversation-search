@@ -487,8 +487,7 @@ const dcsDom = {
   },
 
   /** Official message-track anchors, in DOM order. */
-  anchors() {
-    const flow = dcsDom.flowRoot();
+  anchors(flow = dcsDom.flowRoot()) {
     if (!flow) return [];
     return Array.from(flow.querySelectorAll('[data-chat-anchor-key]'));
   },
@@ -498,12 +497,12 @@ const dcsDom = {
    * official `[data-chat-anchor-key]` attribute is a stable host contract; our
    * own panel subtree never renders inside the flow, so no exclusion needed.
    */
-  findAnchorByNeedle(needle) {
+  findAnchorByNeedle(needle, flow = dcsDom.flowRoot()) {
     const target = dcsDom.normalizeForMatch(needle);
     if (target === '') return null;
     let best = null;
     let bestDepth = -1;
-    for (const element of dcsDom.anchors()) {
+    for (const element of dcsDom.anchors(flow)) {
       if (!dcsDom.isRendered(element)) continue;
       const text = element.textContent;
       if (!text || !dcsDom.normalizeForMatch(text).includes(target)) continue;
@@ -880,34 +879,6 @@ const dcsSessions = {
       }
       check();
     });
-  },
-
-  /** The loaded history window of one session: `{ baseSeq, hasMore, loadingOlder }`. */
-  loadedWindow(ctx, sessionId) {
-    const binding = dcsSessions.binding(ctx, sessionId);
-    const session = binding?.session;
-    if (!session) return null;
-    return {
-      baseSeq: typeof session.baseSeq === 'number' ? session.baseSeq : 0,
-      hasMore: session.hasMore === true,
-      loadingOlder: session.loadingOlder === true,
-    };
-  },
-
-  /**
-   * Jump loader: page earlier history until the loaded window covers `seq`.
-   * Mirrors the official turn navigation, which is not exposed to plugins.
-   * Resolves when the Host finished paging; the promise has no abort hook, so
-   * callers cancel by ignoring the result and clearing their UI.
-   */
-  async loadThrough(ctx, sessionId, seq) {
-    const binding = dcsSessions.binding(ctx, sessionId);
-    const session = binding?.session;
-    if (!session || typeof session.loadThrough !== 'function') {
-      throw new Error('session binding is not available');
-    }
-    await session.loadThrough(seq);
-    return dcsSessions.loadedWindow(ctx, sessionId);
   },
 
   /** Open a session in the main panel. */

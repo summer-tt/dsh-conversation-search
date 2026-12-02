@@ -8,7 +8,7 @@
  * ------------------------------------------------------------------------- */
 
 /** Client services this plugin needs before it may activate. */
-const inject = ['slots', 'locale', 'layout', 'sessions', 'uiWorkspace'];
+const inject = ['slots', 'locale', 'layout', 'sessions', 'uiWorkspace', 'uiConversation'];
 
 /**
  * Mount both halves of the browser UI.

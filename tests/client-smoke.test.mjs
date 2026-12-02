@@ -302,11 +302,16 @@ function createFakeContext() {
  * Execute client.js in a vm with a test-only tail that exposes the bundle's
  * internal DCS namespace, mirroring what the loader factory holds.
  */
-function loadBundle() {
-  const source = readFileSync(bundlePath, 'utf8')
+function loadBundle({ fastJump = false } = {}) {
+  let source = readFileSync(bundlePath, 'utf8')
+  if (fastJump) {
+    source = source.replace('const FIND_TICK_MS = 350;', 'const FIND_TICK_MS = 5;')
+      .replace('const FIND_LAND_TIMEOUT_MS = 12000;', 'const FIND_LAND_TIMEOUT_MS = 1000;')
+      .replace('const FIND_STICK_MS = 900;', 'const FIND_STICK_MS = 15;')
+  }
   const instrumented = source.replace(
     'return { inject, apply };',
-    'return { inject, apply, DCS };',
+    'return { inject, apply, DCS, dcsReadHistoryWindow, dcsCreateHistoryPager, dcsLoadJumpHistory };',
   )
   if (instrumented === source) {
     throw new Error('client-smoke: could not instrument the bundle footer; did build-client change?')
@@ -391,6 +396,8 @@ function loadBundle() {
     URL,
     URLSearchParams,
     DOMException,
+    performance,
+    queueMicrotask,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -430,7 +437,7 @@ test('bundle registers one factory under the package id and exports apply', () =
   const exports = definition.factory(makeRequire())
   assert.equal(typeof exports.apply, 'function')
   assert.ok(Array.isArray(exports.inject))
-  for (const service of ['slots', 'locale', 'layout', 'sessions', 'uiWorkspace']) {
+  for (const service of ['slots', 'locale', 'layout', 'sessions', 'uiWorkspace', 'uiConversation']) {
     assert.ok(exports.inject.includes(service), `apply injects ${service}`)
   }
 })
@@ -533,4 +540,327 @@ test('apply is idempotent per context and leaves no listeners after dispose', ()
   for (const [type, handlers] of windowListeners) {
     assert.equal(handlers.size, 0, `window listener "${type}" removed on dispose`)
   }
+})
+
+function historyFixture(options) {
+  const { definition, dom, highlights } = loadBundle(options)
+  const client = definition.factory(makeRequire())
+  const fake = createFakeContext()
+  const { ctx } = fake
+  function observable(value) {
+    const listeners = new Set()
+    return {
+      getSnapshot: () => value,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      publish(next) {
+        value = next
+        for (const listener of [...listeners]) listener()
+      },
+    }
+  }
+  const durable = (seq) => ({ type: 'event', event: { seq } })
+  const transient = { type: 'transient', event: { seq: 80 } }
+  const messages = [transient, durable(100)]
+  const groups = []
+  const chat = { order: [] }
+  const views = { get: () => chat, grouped: () => ({ entries: groups }) }
+  const sessionState = observable({
+    openState: 'open', historyAvailability: 'confirmed', historyEpoch: 1,
+    hasMore: true, historyLoadStatus: 'idle', loadingOlder: false,
+  })
+  const state = (patch) => sessionState.publish({ ...sessionState.getSnapshot(), ...patch })
+  const eventSource = observable({ revision: 1, hasMore: true, entries: messages, change: { kind: 'replace', entries: messages } })
+  const conversation = observable({ history: { firstSeq: 100, reconciliation: 1 }, views })
+  const session = { ...sessionState }
+  for (const property of ['baseSeq', 'hasMore', 'loadingOlder']) {
+    Object.defineProperty(session, property, { get: () => assert.fail(`read private Session.${property}`) })
+  }
+  const binding = { sessionId: 's', session, eventSource }
+  const list = observable({ byId: { s: { id: 's', retainedBy: { mainView: 1 } } } })
+  ctx.sessions.binding = (id) => id === 's' ? binding : undefined
+  ctx.sessions.list = list
+  ctx.uiConversation = { binding(owner) {
+    assert.equal(owner, binding)
+    return { snapshot: conversation }
+  } }
+  const assemble = (firstSeq) => conversation.publish({ history: { firstSeq, reconciliation: 1 }, views })
+  function publishPage(seq, hasMore = true, { assembled = true, settled = true } = {}) {
+    const previous = eventSource.getSnapshot()
+    const entries = seq === null ? [] : [durable(seq)]
+    eventSource.publish({
+      revision: previous.revision + 1, hasMore, entries: [...entries, ...previous.entries],
+      change: { kind: 'prepend', entries },
+    })
+    if (assembled && seq !== null) assemble(seq)
+    state({ hasMore, ...(settled ? { historyLoadStatus: 'idle', loadingOlder: false } : {}) })
+  }
+  const makeSearch = (pager) => (checkPage, args) => pager.searchEarlier({
+    sessionId: 's', scope: 'query', beyondWindow: true, checkPage, ...args,
+  })
+  return { client, fake, ctx, dom, highlights, session, state, assemble, publishPage, list, makeSearch, chat, groups }
+}
+
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
+
+test('earlier search checks assembled pages in order and stops at the first rendered hit', async () => {
+  const { client, ctx, session, publishPage, assemble, chat, groups, makeSearch } = historyFixture()
+  const pager = client.dcsCreateHistoryPager(ctx)
+  const search = makeSearch(pager)
+  const requested = []
+  const checked = []
+  const pendingRender = Promise.withResolvers()
+  session.loadOlder = (...args) => {
+    assert.equal(args.length, 0)
+    requested.push(requested.length ? 40 : 70)
+    const seq = requested.at(-1)
+    publishPage(seq, true, { assembled: seq !== 70 })
+  }
+  const checkPage = ({ before, after }) => {
+    assert.equal(after.chat, chat)
+    assert.equal(after.groupEntries, groups)
+    assert.equal(after.eventFirstSeq, after.firstSeq)
+    checked.push([before.firstSeq, after.firstSeq])
+    return after.firstSeq === 70 ? pendingRender.promise : { status: 'match', match: 'old message' }
+  }
+  assert.equal((await search(checkPage, { beyondWindow: false })).status, 'within-window')
+  const run = search(checkPage)
+  assert.equal(search(checkPage), run)
+  await nextTurn()
+  assert.deepEqual(requested, [70])
+  assert.deepEqual(checked, [])
+  assemble(70)
+  await nextTurn()
+  assert.deepEqual(requested, [70])
+  assert.deepEqual(checked, [[100, 70]])
+  pendingRender.resolve({ status: 'empty' })
+  const result = await run
+  assert.equal(result.status, 'match')
+  assert.equal(result.match, 'old message')
+  assert.equal(result.pages, 2)
+  assert.deepEqual(requested, [70, 40])
+  assert.deepEqual(checked, [[100, 70], [70, 40]])
+})
+
+test('earlier search leaves host loading and pendingConsumption to the host', async () => {
+  const { client, ctx, session, state, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  session.loadOlder = () => assert.fail('plugin requested a host-owned page')
+  session.consumeOlder = () => assert.fail('plugin consumed a host-owned page')
+  state({ historyLoadStatus: 'loading', loadingOlder: true })
+  const run = search(({ after }) => ({ status: 'match', match: after.firstSeq }))
+  await nextTurn()
+  state({ historyLoadStatus: 'pendingConsumption', loadingOlder: false })
+  await nextTurn()
+  publishPage(70)
+  const result = await run
+  assert.equal(result.status, 'match')
+  assert.equal(result.match, 70)
+  assert.equal(result.pages, 1)
+})
+
+test('earlier search retries an unconfirmed page before requesting more history', async () => {
+  const { client, ctx, session, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  let requests = 0
+  session.loadOlder = () => publishPage((4 - ++requests) * 20)
+  const first = await search(() => ({ status: 'unconfirmed' }))
+  assert.equal(first.status, 'continue')
+  assert.equal(first.reason, 'unconfirmed')
+  const checked = []
+  const result = await search(({ after }) => {
+    checked.push([after.firstSeq, requests])
+    return after.firstSeq === 60 ? { status: 'checked' } : { status: 'match', match: 'older' }
+  })
+  assert.equal(result.status, 'match')
+  assert.deepEqual(checked, [[60, 1], [40, 2]])
+})
+
+test('earlier search respects a page limit and an in-flight request may cross the time budget', async () => {
+  const { client, ctx, session, publishPage, makeSearch } = historyFixture()
+  let requests = 0
+  let time = 0
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx, { now: () => time, budgetMs: 50 }))
+  session.loadOlder = () => publishPage(100 - 10 * ++requests)
+  const empty = () => ({ status: 'empty' })
+  const limit = await search(empty)
+  assert.equal(limit.status, 'continue')
+  assert.equal(limit.reason, 'budget')
+  assert.equal(limit.pages, 3)
+  assert.equal(requests, 3)
+
+  session.loadOlder = () => {
+    publishPage(100 - 10 * ++requests)
+    time += 60
+  }
+  const deadline = await search(() => assert.fail('ran the render check after the deadline'))
+  assert.equal(deadline.reason, 'unconfirmed')
+  assert.equal(requests, 4)
+  const retry = await search(({ after }) => ({ status: 'match', match: after.firstSeq }))
+  assert.equal(retry.match, 60)
+  assert.equal(requests, 4)
+})
+
+test('cancelled earlier search ignores the old completion and retries its page without another pull', async () => {
+  const { client, ctx, session, state, publishPage, makeSearch } = historyFixture()
+  const pager = client.dcsCreateHistoryPager(ctx)
+  const search = makeSearch(pager)
+  const pending = Promise.withResolvers()
+  let requests = 0
+  session.loadOlder = async () => {
+    requests++
+    state({ historyLoadStatus: 'loading', loadingOlder: true })
+    await pending.promise
+    publishPage(70)
+  }
+  const old = search(() => assert.fail('cancelled operation consumed a result'))
+  await nextTurn()
+  pager.cancel()
+  assert.equal((await old).status, 'cancelled')
+  const retry = search(({ after }) => ({ status: 'match', match: after.firstSeq }))
+  await nextTurn()
+  assert.equal(requests, 1)
+  pending.resolve()
+  const outcome = await retry
+  assert.equal(outcome.status, 'match')
+  assert.equal(outcome.match, 70)
+  assert.equal(requests, 1)
+})
+
+test('a historyEpoch change cancels the render check and discards its result', async () => {
+  const { client, ctx, session, state, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const pending = Promise.withResolvers()
+  let inspection
+  session.loadOlder = () => publishPage(70)
+  const result = search(({ signal }) => {
+    inspection = signal
+    return pending.promise
+  })
+  await nextTurn()
+  assert.equal(inspection.aborted, false)
+  state({ historyEpoch: 2 })
+  assert.equal((await result).status, 'invalidated')
+  assert.equal(inspection.aborted, true)
+  pending.resolve({ status: 'match', match: 'old result' })
+  session.loadOlder = () => publishPage(40, false)
+  assert.equal((await search(({ after }) => ({ status: 'match', match: after.firstSeq }))).match, 40)
+})
+
+test('earlier search distinguishes cached, unavailable, failed, stalled and terminal empty history', async () => {
+  const { client, ctx, session, state, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const checkPage = () => assert.fail('no earlier durable events to inspect')
+  session.loadOlder = () => assert.fail('history is not pageable')
+  state({ historyAvailability: 'cached' })
+  assert.equal((await search(checkPage)).status, 'cached')
+  state({ historyAvailability: 'unavailable' })
+  assert.equal((await search(checkPage)).status, 'unavailable')
+  state({ historyAvailability: 'confirmed' })
+  session.loadOlder = () => {}
+  assert.equal((await search(checkPage)).status, 'no-progress')
+  session.loadOlder = () => state({ historyLoadStatus: 'error' })
+  assert.equal((await search(checkPage)).status, 'error')
+  const failure = new Error('transport failure')
+  session.loadOlder = async () => { throw failure }
+  assert.equal((await search(checkPage)).error, failure)
+  session.loadOlder = () => publishPage(null, false)
+  assert.equal((await search(checkPage)).status, 'exhausted')
+})
+
+test('indexed jump waits for deferred consumption and asks for the exact uncovered target', async () => {
+  const { client, ctx, session, state, publishPage } = historyFixture()
+  const calls = []
+  session.loadThrough = (seq) => {
+    calls.push(seq)
+    publishPage(seq)
+  }
+  const jump = (seq) => client.dcsLoadJumpHistory(ctx, 's', seq, {
+    signal: new AbortController().signal, timeoutMs: 1000,
+  })
+  assert.equal((await jump(105)).status, 'covered')
+  state({ historyLoadStatus: 'pendingConsumption', loadingOlder: false })
+  const run = jump(50)
+  await nextTurn()
+  assert.deepEqual(calls, [])
+  publishPage(70)
+  assert.equal((await run).status, 'covered')
+  assert.deepEqual(calls, [50])
+})
+
+function renderTestRows(document) {
+  const flow = document.createElement('div')
+  const owner = document.createElement('div')
+  const rect = { top: 80, left: 0, right: 300, bottom: 120, width: 300, height: 40 }
+  const rows = []
+  owner.setAttribute('data-conversation-session', 's')
+  flow.closest = (selector) => selector === '[data-conversation-session]' ? owner : null
+  flow.getBoundingClientRect = () => rect
+  flow.querySelectorAll = () => rows
+  document.querySelectorAll = (selector) => selector.includes('[data-chat-flow]') ? [flow] : []
+  document.createTreeWalker = (row, _kind, filter) => {
+    const text = row.childNodes.filter((node) => filter.acceptNode(node) === 1)
+    return { nextNode: () => text.shift() }
+  }
+  document.createRange = () => ({
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset },
+    setEnd() {},
+    getClientRects: () => [rect],
+    getBoundingClientRect: () => rect,
+  })
+  return (key, text) => {
+    const row = document.createElement('div')
+    row.dataset.chatTurn = '3'
+    row.dataset.chatAnchorKey = key
+    row.dataset.chatKind = 'assistant'
+    row.getClientRects = () => [rect]
+    row.getBoundingClientRect = () => rect
+    row.textContent = text
+    row.childNodes.push({ nodeValue: text, parentElement: row })
+    rows.unshift(row)
+    return row
+  }
+}
+
+test('find bar jumps past a visible same-turn fallback and clears matches on authority loss', async (t) => {
+  const { fake, client, ctx, session, state, publishPage, dom, highlights, list } = historyFixture({ fastJump: true })
+  const appendRow = renderTestRows(dom.document)
+  const later = appendRow('later', 'A later message in the same turn')
+  const calls = []
+  session.loadOlder = () => assert.fail('find bar sent an implicit ordinary page request')
+  session.loadThrough = (seq) => {
+    calls.push(seq)
+    assert.equal(seq, 50)
+    publishPage(seq)
+    appendRow('target', 'A searchable target appears here')
+  }
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const findBar = client.DCS.findBarApi
+  findBar.openFindBar('later')
+  assert.equal(findBar.getState().matches.length, 1)
+  assert.equal(findBar.getState().matches[0].row, later)
+  state({ historyAvailability: 'cached' })
+  assert.equal(findBar.getState().matches.length, 1)
+  state({ historyAvailability: 'unavailable', historyEpoch: 2 })
+  assert.equal(findBar.getState().matches.length, 0)
+  assert.equal(highlights.has('dcs-find-match'), false)
+  assert.equal(highlights.has('dcs-find-current'), false)
+  findBar.openFindBar('later')
+  assert.equal(findBar.getState().matches.length, 0, 'stale DOM was still mounted after authority loss')
+
+  state({ historyAvailability: 'confirmed', historyEpoch: 3 })
+  list.publish({ byId: { other: { id: 'other', retainedBy: { mainView: 1 } } } })
+  assert.equal(findBar.getState().matches.length, 0)
+  list.publish({ byId: { s: { id: 's', retainedBy: { mainView: 1 } } } })
+  await findBar.jumpToHit({ sessionId: 's', seq: 50, turn: 3, kind: 'assistant',
+    query: 'searchable target', snippet: 'A searchable target appears here' })
+  assert.deepEqual(calls, [50])
+  const result = findBar.getState()
+  assert.equal(result.status, 'landed')
+  assert.equal(result.matches[result.currentIndex].row.dataset.chatAnchorKey, 'target')
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  assert.deepEqual(calls, [50], 'jump finally must not top up history')
 })
