@@ -330,7 +330,7 @@ function FindBarOverlay(props) {
     const countText = !hasQuery || total === 0 ? t('find.zero') : t('find.count', { current, total });
     const jumping = state.status === 'jumping';
     const canGoEarlier = !jumping && hasQuery && state.message !== 'find.historyViewPending' && state.message !== 'find.historyUnavailable';
-    const canGoLater = !jumping && (total > 1 || state.earlierStatus === 'find.earlierSearching');
+    const canGoLater = !jumping && (total > 0 || state.earlierStatus === 'find.earlierSearching');
 
     let statusText = '';
     let statusTone = '';
@@ -1876,7 +1876,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       setCurrentIndex(total - 1, true);
     } else if (delta < 0) {
       void runEarlier(flow, state).catch((error) => DCS.log.warn('earlier search failed', error));
-    } else if (total > 0 && (index < total - 1 || dcsReadSessionHistory(ctx, currentSessionId()).snapshot?.hasMore === false)) {
+    } else if (total > 0) {
       setCurrentIndex((index + 1) % total, true);
     }
   }

@@ -1100,12 +1100,13 @@ function findBarControls(fixture, t) {
     controls().find((control) => control.type === 'input').props.ref(input)
     for (const handler of windowListeners.get('keydown')) handler({ key: 'Enter', shiftKey, target: input, preventDefault() {} })
   }
-  const previous = () => {
-    const button = controls().filter((control) => control.type === 'button')[0]
-    assert.equal(button.props.disabled, false)
-    button.props.onClick()
+  const button = (index) => controls().filter((control) => control.type === 'button')[index].props
+  const click = (index) => {
+    const control = button(index)
+    assert.equal(control.disabled, false)
+    control.onClick()
   }
-  return { bar, key, previous }
+  return { bar, key, previous: () => click(0), next: () => click(1), nextDisabled: () => button(1).disabled }
 }
 
 async function waitForFind(predicate, timeout = 3000) {
@@ -1249,22 +1250,59 @@ test('reverse navigation cancels an in-flight earlier search without selecting i
   assert.equal(requests, 1)
 })
 
-test('highlight budget does not truncate navigation or select from earlier history prematurely', async (t) => {
+test('Next and Enter keep zero and one loaded match in place with older history available', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, highlights } = fixture
+  renderTestRows(dom.document)('tail', 120, 'Current needle')
+  let requests = 0
+  session.loadOlder = () => { requests++ }
+  const { bar, key, next, nextDisabled } = findBarControls(fixture, t)
+  bar.openFindBar('absent')
+  await waitForFind(() => bar.getState().message === 'find.loadedNoResults')
+  assert.equal(nextDisabled(), true)
+  key(false)
+  assert.equal(bar.getState().currentIndex, -1)
+  assert.equal(highlights.has('dcs-find-current'), false)
+
+  bar.openFindBar('needle')
+  await waitForFind(() => bar.getState().matches.length === 1)
+  const range = highlights.get('dcs-find-current').ranges[0]
+  for (const advance of [next, () => key(false)]) {
+    advance()
+    assert.equal(bar.getState().currentIndex, 0)
+    const current = highlights.get('dcs-find-current').ranges[0]
+    assert.equal(current.startContainer, range.startContainer)
+    assert.equal(current.startOffset, range.startOffset)
+  }
+  assert.equal(requests, 0)
+})
+
+test('Next wraps after the full match count even when painting is truncated', async (t) => {
   const fixture = historyFixture()
   const { dom, session, highlights } = fixture
   renderTestRows(dom.document)('many', 120, 'needle '.repeat(5100))
-  session.loadOlder = () => assert.fail('navigation stayed within the loaded range')
-  const { bar, key } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => { requests++ }
+  const { bar, key, next } = findBarControls(fixture, t)
   bar.openFindBar('needle')
   await waitForFind(() => bar.getState().matches.length === 5100)
-  assert.equal(highlights.get('dcs-find-match').ranges.length, 2000)
+  const painted = highlights.get('dcs-find-match').ranges
+  assert.equal(painted.length, 2000)
   const createRange = dom.document.createRange
   let allocated = 0
   dom.document.createRange = () => { allocated++; return createRange() }
   key(false)
   await waitForFind(() => bar.getState().currentIndex === 1)
   assert.ok(allocated <= 2, `${allocated} Range allocations for one navigation`)
+  for (let index = 2; index < 5100; index++) key(false)
+  assert.equal(bar.getState().currentIndex, 5099)
+  assert.equal(highlights.get('dcs-find-current').ranges[0].startOffset, 5099 * 'needle '.length)
+  next()
+  assert.equal(bar.getState().currentIndex, 0)
+  assert.equal(highlights.get('dcs-find-current').ranges[0].startOffset, 0)
+  assert.equal(highlights.get('dcs-find-match').ranges.length, 2000)
   assert.equal(bar.getState().message, 'find.extra.matchLimit')
+  assert.equal(requests, 0)
 })
 
 test('an unrelated live tail publication does not invalidate an older page check', async () => {
