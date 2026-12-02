@@ -573,9 +573,9 @@ function historyFixture(options) {
     locations: { getTurn: () => chat.order },
     nodes: { get: (key) => byKey.get(key), values: () => [...byKey.values()] },
   }
-  const setNode = (key, anchorSeq, text) => {
+  const setNode = (key, anchorSeq, text, extra = {}) => {
     if (!byKey.has(key)) chat.order = [...chat.order, key]
-    byKey.set(key, { key, anchorSeq, text, data: { text }, location: { turn: { turn: anchorSeq < 100 ? 1 : anchorSeq < 140 ? 2 : 3 } } })
+    byKey.set(key, { key, anchorSeq, text, data: { text }, location: { turn: { turn: anchorSeq < 100 ? 1 : anchorSeq < 140 ? 2 : 3 } }, ...extra })
   }
   const views = { get: () => chat, grouped: () => ({ entries: groups }) }
   const sessionState = observable({
@@ -847,7 +847,7 @@ function renderTestRows(document) {
     row.contains = () => false
     row.closest = (selector) => selector.includes('[data-chat-anchor-key]') ? row : null
     row.textContent = text
-    row.childNodes.push({ nodeValue: text, parentElement: row })
+    row.childNodes.push({ nodeType: 3, nodeValue: text, parentElement: row })
     rows.unshift(row)
     return row
   }
@@ -1348,4 +1348,126 @@ test('later navigation rechecks updated rows in the confirmed window during canc
   key(false)
   await waitForFind(() => bar.getState().matches.length === 1)
   assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'current')
+})
+
+function giveMarkdownBody(document, row, blocks) {
+  const body = document.createElement('div')
+  const rawNodes = []
+  function append(parent, value) {
+    if (typeof value === 'string') {
+      const node = { nodeType: 3, nodeValue: value, parentElement: parent }
+      parent.childNodes.push(node)
+      rawNodes.push(node)
+      return
+    }
+    const [name, children, href] = value
+    const el = document.createElement(name)
+    if (href) {
+      el.setAttribute('href', href)
+      const glyph = document.createElement('svg')
+      glyph.localName = 'svg'
+      glyph.setAttribute('aria-hidden', 'true')
+      el.appendChild(glyph)
+    }
+    parent.appendChild(el)
+    for (const child of children) append(el, child)
+    el.textContent = children.map((child) => typeof child === 'string' ? child : child[1].join('')).join('')
+  }
+  for (const [index, block] of blocks.entries()) {
+    if (index > 0) append(body, '\n')
+    append(body, block)
+  }
+  row.querySelectorAll = (selector) => selector === '[data-text-interaction-source]' ? [body] : []
+  const walker = document.createTreeWalker
+  document.createTreeWalker = (element, kind, filter) => {
+    if (element !== row) return walker(element, kind, filter)
+    const queue = rawNodes.filter((node) => filter.acceptNode(node) === 1)
+    return { nextNode: () => queue.shift() }
+  }
+}
+
+test('committed standard Markdown structure can confirm an empty page and then select a later page match', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    const first = requests === 1
+    const seq = first ? 70 : 40
+    const key = first ? 'near' : 'far'
+    const text = first ? '# Heading\n\nUse **bold** and `code` or [link](https://example.test/a)' : 'Use **needle** here'
+    const row = mount(key, seq, '')
+    giveMarkdownBody(dom.document, row, first ? [
+      ['h1', ['Heading']], ['p', ['Use ', ['strong', ['bold']], ' and ', ['code', ['code']], ' or ', ['a', ['link'], 'https://example.test/a']]],
+    ] : [['p', ['Use ', ['strong', ['needle']], ' here']]])
+    setNode(key, seq, undefined, { kind: 'assistant-step', data: { status: 'settled', blocks: [{ kind: 'text', text }] } })
+    publishPage(seq)
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'far')
+  assert.equal(requests, 2)
+})
+
+test('same-row prepend compares against the selected occurrence after its offset moves', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  const partial = mount('partial', 110, 'needle previous selected text')
+  setNode('partial', 110, 'needle previous selected text')
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    assert.equal(requests, 1)
+    const text = 'Earlier needle in this row. needle previous selected text'
+    partial.dataset.chatReadingSeq = '70'
+    partial.childNodes[0].nodeValue = text
+    setNode('partial', 70, text)
+    publishPage(70)
+  }
+  bar.openFindBar('needle')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex].rawStart, 0)
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rawStart === 8)
+  assert.equal(requests, 1)
+})
+
+test('plain or stale look-alike Markdown text cannot confirm the published body', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage, mutate } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  let row
+  session.loadOlder = () => {
+    requests++
+    assert.equal(requests, 1)
+    row = mount('near', 70, '')
+    giveMarkdownBody(dom.document, row, [['p', ['Use needle here']]])
+    setNode('near', 70, undefined, {
+      kind: 'assistant-step', data: { status: 'settled', blocks: [{ kind: 'text', text: 'Use **needle** here' }] },
+    })
+    publishPage(70)
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => row !== undefined)
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
+  giveMarkdownBody(dom.document, row, [['p', ['Use ', ['strong', ['needle']], ' here with stale suffix']]])
+  mutate([{ type: 'childList', target: row }])
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 0)
+  giveMarkdownBody(dom.document, row, [['p', ['Use ', ['strong', ['needle']], ' here']]])
+  mutate([{ type: 'childList', target: row }])
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
+  assert.equal(requests, 1)
 })

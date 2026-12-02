@@ -1231,7 +1231,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       const rawLast = collapsed.map[match.start + match.length - 1];
       if (typeof rawStart !== 'number' || typeof rawLast !== 'number') continue;
       records.push({
-        row, rawStart, rowKey: row.dataset.chatAnchorKey || '',
+        row, rawStart, rawText: segments.raw, rowKey: row.dataset.chatAnchorKey || '',
         get range() { return createMatchRange(segments, rawStart, rawLast + 1); },
       });
     }
@@ -1488,6 +1488,78 @@ DCS.startFindBar = function startFindBar(ctx) {
       && (left.row === right.row || (left.rowKey && left.rowKey === right.rowKey));
   }
 
+  // Only project syntax whose final DOM shape can be checked. Anything else
+  // stays pending until a public renderer can establish its text coverage.
+  function markdownInline(source) {
+    const tokens = [];
+    const pattern = /(\*\*|__|\*|_|`)([^\n]+?)\1|\[([^\]\n]+)\]\((https?:\/\/[^\s()]+)\)/gu;
+    let start = 0;
+    for (const match of source.matchAll(pattern)) {
+      const plain = source.slice(start, match.index);
+      if (/[\\`*_\[\]<>$&~]/u.test(plain)) return null;
+      if (plain) tokens.push(plain);
+      const content = match[2] ?? match[3];
+      if (match[1] !== '`' && /[\\`*_\[\]<>$&~]/u.test(content)) return null;
+      const tag = match[4] ? 'A' : match[1] === '`' ? 'CODE' : match[1].length === 2 ? 'STRONG' : 'EM';
+      tokens.push([tag, content, match[4] ?? '']);
+      start = match.index + match[0].length;
+    }
+    const rest = source.slice(start);
+    if (/[\\`*_\[\]<>$&~]/u.test(rest)) return null;
+    if (rest) tokens.push(rest);
+    return tokens;
+  }
+
+  function markdownDocument(source) {
+    const blocks = [];
+    let paragraph = [];
+    const flush = () => {
+      if (!paragraph.length) return true;
+      const tokens = markdownInline(paragraph.join(' '));
+      paragraph = [];
+      if (!tokens) return false;
+      blocks.push(['P', tokens]);
+      return true;
+    };
+    for (const line of source.replace(/\r\n?/gu, '\n').split('\n')) {
+      const heading = /^(#{1,6}) +([^#]+)$/u.exec(line);
+      if (heading) {
+        const tokens = markdownInline(heading[2].trim());
+        if (!tokens || !flush()) return null;
+        blocks.push(['H' + heading[1].length, tokens]);
+      } else if (!line.trim()) {
+        if (!flush()) return null;
+      } else {
+        if (/^(?:\s{4}|\t| {0,3}(?:[-+>*] |\d+[.)] |[#=|]|[-_*]{3}))/u.test(line)) return null;
+        paragraph.push(line.trim());
+      }
+    }
+    return flush() && blocks.length ? blocks : null;
+  }
+
+  function markdownMatchesDom(root, source) {
+    const blocks = markdownDocument(source);
+    const children = Array.from(root.childNodes).filter((node) => node.nodeType !== Node.TEXT_NODE || node.nodeValue.trim() !== '');
+    if (!blocks || children.length !== blocks.length) return false;
+    return blocks.every(([tag, tokens], index) => {
+      const block = children[index];
+      if (block.tagName !== tag || block.closest('[hidden]') || block.childNodes.length !== tokens.length) return false;
+      return tokens.every((token, offset) => {
+        const node = block.childNodes[offset];
+        const normalized = (value) => String(value ?? '').replace(/\s+/gu, ' ');
+        if (typeof token === 'string') return node.nodeType === Node.TEXT_NODE && normalized(node.nodeValue) === normalized(token);
+        const [inline, text, href] = token;
+        if (node.tagName !== inline || node.closest('[hidden]')) return false;
+        const content = Array.from(node.childNodes);
+        const glyph = content[0];
+        if (inline === 'A' && glyph?.localName === 'svg' && glyph.getAttribute('aria-hidden') === 'true'
+          && glyph.textContent === '') content.shift();
+        return content.length === 1 && content[0].nodeType === Node.TEXT_NODE
+          && normalized(content[0].nodeValue) === normalized(text) && (!href || node.getAttribute('href') === href);
+      });
+    });
+  }
+
   function rowContentMatchesNode(row, node) {
     if (!node) return false;
     const part = row.dataset.chatGroupPart;
@@ -1507,7 +1579,9 @@ DCS.startFindBar = function startFindBar(ctx) {
       const blocks = node.data.blocks.filter((block) => block.kind !== 'tool-call'
         && (part === 'reasoning' ? block.kind === 'reasoning' : part !== 'response' || block.kind !== 'reasoning'));
       if (!blocks.length || blocks.some((block) => block.kind !== 'text' || typeof block.text !== 'string')) return false;
-      text = blocks.map((block) => block.text).join(' ');
+      const roots = Array.from(row.querySelectorAll('[data-text-interaction-source]'))
+        .filter((root) => !root.closest('[hidden]'));
+      return roots.length === blocks.length && roots.every((root, index) => markdownMatchesDom(root, blocks[index].text));
     } else if ((node.kind === 'user' || node.kind === 'steering') && Array.isArray(node.data?.content)) {
       const content = node.data.content;
       if (!content.length || content.some((block) => block.type !== 'text' || typeof block.text !== 'string')) return false;
@@ -1516,7 +1590,8 @@ DCS.startFindBar = function startFindBar(ctx) {
     // Compare simple text with the actual visible text. Markdown or other
     // custom rendering whose text differs cannot prove a negative result.
     const expected = normalizeQueryText(text ?? '');
-    return expected !== '' && normalizeQueryText(collectRowRaw(row)).includes(expected);
+    const bubble = row.querySelector('[data-message-bubble]');
+    return expected !== '' && normalizeQueryText(collectRowRaw(bubble ?? row)) === expected;
   }
 
   function captureCheckedWindow(flow) {
@@ -1645,8 +1720,22 @@ DCS.startFindBar = function startFindBar(ctx) {
         const anchorIndex = anchor ? rows.findIndex((row) => row === anchor.row || row.dataset.chatAnchorKey === anchor.rowKey) : rows.length;
         if (anchorIndex < 0) return { status: 'unconfirmed' };
         const olderRows = new Set(rows.slice(0, anchorIndex));
+        const selectedRow = rows[anchorIndex];
+        let selectedOffset = anchor?.rawStart;
+        if (anchor && expected.has(selectedRow?.dataset.chatAnchorKey)) {
+          const raw = collectRowSegments(selectedRow)?.raw;
+          const oldText = anchor.rawText;
+          const start = raw && oldText ? raw.indexOf(oldText) : -1;
+          if (start < 0 || raw.indexOf(oldText, start + 1) >= 0) {
+            return { status: 'unconfirmed', reason: 'render-unsupported' };
+          }
+          selectedOffset += start;
+          if (!found.some((record) => record.row === selectedRow && record.rawStart === selectedOffset)) {
+            return { status: 'unconfirmed', reason: 'render-unsupported' };
+          }
+        }
         const earlier = found.filter((record) => olderRows.has(record.row)
-          || (anchor && record.row === rows[anchorIndex] && record.rawStart < anchor.rawStart));
+          || (anchor && record.row === selectedRow && record.rawStart < selectedOffset));
         if (earlier.length > 0) return { status: 'match', match: earlier.at(-1) };
         const verified = captureEarlierRows(run.flow);
         return { status: 'checked', onChecked: () => { run.evidence.rows = verified; } };
