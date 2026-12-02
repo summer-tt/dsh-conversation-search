@@ -4308,6 +4308,21 @@ DCS.startFindBar = function startFindBar(ctx) {
     });
   }
 
+  function sameUserSeat(before, after, impact) {
+    if (before.kind !== 'user' || after.kind !== 'user' || before.anchorSeq !== after.anchorSeq
+      || before.readingSeq !== after.readingSeq || before.visibility !== after.visibility
+      || before.groupTree !== after.groupTree || before.location?.kind !== after.location?.kind
+      || before.location?.turn?.turn !== after.location?.turn?.turn
+      || before.location?.step?.step !== after.location?.step?.step) return false;
+    if (impact.oldGroups.some((group) => group.members.some((member) => member.key === before.key))
+      || impact.newGroups.some((group) => group.members.some((member) => member.key === after.key))) return false;
+    const left = before.data;
+    const right = after.data;
+    if (!Array.isArray(left?.content) || !Array.isArray(right?.content)
+      || left.content.some((block) => block.type !== 'text') || right.content.some((block) => block.type !== 'text')) return false;
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+
   async function checkEarlierPage(run, { after, impact, signal }) {
     const confirm = (result, rows) => ({
       ...result,
@@ -4371,8 +4386,12 @@ DCS.startFindBar = function startFindBar(ctx) {
         // proves that React reached this Node. Text-only replacement requires
         // its own observable content evidence below.
         if (previous.row !== row || previous.readingSeq !== seq) return true;
+        const oldNode = impact.old.get(nodeKey);
+        if (affectedDom.get(row) === previous.revision && sameUserSeat(oldNode, node, impact)) {
+          return DCS.dom.isRendered(row) && rowContentMatchesNode(row, node);
+        }
         return (affectedDom.get(row) ?? 0) > (previous.revision ?? 0)
-          && rowContentMatchesNode(row, node) && !rowContentMatchesNode(row, impact.old.get(nodeKey));
+          && rowContentMatchesNode(row, node) && !rowContentMatchesNode(row, oldNode);
       });
       if (mounted.length === expected.size && new Set(mounted.map((row) => row.dataset.chatAnchorKey)).size === expected.size) {
         const inspected = new Map(mounted.map((row) => [row, { revision: affectedDom.get(row), visible: DCS.dom.isRendered(row) }]));

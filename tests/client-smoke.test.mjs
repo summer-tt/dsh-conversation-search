@@ -1507,3 +1507,36 @@ test('continuing after a page budget keeps the checked row evidence for a same-k
   await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'page-3')
   assert.equal(requests, 4)
 })
+
+test('a rebuilt identical user node does not block the next page', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  const user = () => ({
+    kind: 'user', readingSeq: 70, visibility: 'visible', groupTree: 'exchange',
+    location: { kind: 'step', turn: { turn: 1 }, step: { step: 1 } },
+    data: { kind: 'user', messageId: 'test-user', seq: 70, time: 123,
+      content: [{ type: 'text', text: 'Unchanged user message' }], source: { kind: 'user' } },
+  })
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    setNode('user', 70, undefined, user())
+    if (requests === 1) {
+      mount('user', 70, 'Unchanged user message')
+      publishPage(70)
+    } else {
+      assert.equal(requests, 2)
+      mount('older', 40, 'Earlier needle')
+      setNode('older', 40, 'Earlier needle')
+      publishPage(40)
+    }
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'older')
+  assert.equal(requests, 2)
+})
