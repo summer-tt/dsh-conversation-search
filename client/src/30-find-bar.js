@@ -532,6 +532,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   const needleCache = new Map();
   let highlightSupport = null;
   const historyPager = dcsCreateHistoryPager(ctx);
+  const historyDom = new WeakMap();
+  const flowHistory = new WeakMap();
 
   /* ------------------------------- utilities ------------------------------ */
 
@@ -595,25 +597,6 @@ DCS.startFindBar = function startFindBar(ctx) {
       .replace(/\u0000/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-  }
-
-  function cssEscapeAttributeValue(value) {
-    try {
-      if (typeof CSS !== 'undefined' && CSS && typeof CSS.escape === 'function') return CSS.escape(value);
-    } catch (error) {
-      /* fall through to manual escaping */
-    }
-    return String(value).replace(/["\\]/g, '\\$&');
-  }
-
-  function queryRowByAnchor(flow, key) {
-    if (!flow || typeof key !== 'string' || key === '') return null;
-    try {
-      return flow.querySelector('[data-chat-anchor-key="' + cssEscapeAttributeValue(key) + '"]');
-    } catch (error) {
-      DCS.log.debug('anchor lookup failed', error);
-      return null;
-    }
   }
 
   /* ----------------------------- toast handling --------------------------- */
@@ -720,8 +703,7 @@ DCS.startFindBar = function startFindBar(ctx) {
    * can be zero-sized, so prefer the largest painted flow, then a flow with
    * rendered rows.
    */
-  function activeFlow() {
-    const sessionId = currentSessionId();
+  function mountedFlow(sessionId) {
     const candidates = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR));
     const scoped = candidates.filter((element) => element.closest('[data-conversation-session]'));
     const flows = scoped.length > 0
@@ -743,6 +725,40 @@ DCS.startFindBar = function startFindBar(ctx) {
       if (element.isConnected && Array.from(element.querySelectorAll(FIND_ROW_SELECTOR)).some((row) => DCS.dom.isRendered(row))) return element;
     }
     return scoped.length === 0 ? flows[0] ?? null : null;
+  }
+
+  function activeFlow() {
+    const sessionId = currentSessionId();
+    const history = dcsReadSessionHistory(ctx, sessionId);
+    const flow = mountedFlow(sessionId);
+    const renderedHistory = flow && flowHistory.get(flow);
+    if (!history.binding || !history.snapshot) return renderedHistory ? null : flow;
+    const previous = historyDom.get(history.binding);
+    const foreign = renderedHistory && !dcsSameHistory(renderedHistory, history);
+    if (!previous || previous.epoch !== history.epoch || history.availability === 'unavailable' || foreign) {
+      const blocked = previous?.blocked ?? new Set();
+      if (previous?.flow) blocked.add(previous.flow);
+      // A different mounted flow is evidence only once the previous one has
+      // detached. If the previous identity is unknown, quarantine this root.
+      if (flow && (foreign || history.availability === 'unavailable'
+        || (previous && (!previous.flow || previous.flow.isConnected)))) blocked.add(flow);
+      historyDom.set(history.binding, { epoch: history.epoch, flow, blocked });
+    }
+    const record = historyDom.get(history.binding);
+    if (history.availability === 'unavailable' || !flow) return null;
+    if (record.blocked.size > 0) {
+      // Core publishes the epoch independently of React. A replacement Chat
+      // root after the old root detached is observable evidence of a new mount.
+      // An in-place commit has no public history-generation marker.
+      for (const old of record.blocked) {
+        if (old.isConnected) return null;
+      }
+      if (flow.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') !== sessionId) return null;
+      record.blocked.clear();
+    }
+    record.flow = flow;
+    flowHistory.set(flow, { binding: history.binding, epoch: history.epoch });
+    return flow;
   }
 
   function renderedRowsForTurn(flow, turn) {
@@ -777,7 +793,9 @@ DCS.startFindBar = function startFindBar(ctx) {
     const flowKind = row && row.dataset ? row.dataset.chatFlowKind || '' : '';
     if (flowKind === '') return 0;
     if (kind === 'user') return flowKind === 'user' || flowKind === 'steering' ? 2 : 0;
-    if (kind === 'assistant') return flowKind === 'assistant-step' ? 2 : flowKind === 'turn-process' ? 1 : 0;
+    if (kind === 'assistant' || kind === 'thinking') {
+      return flowKind === 'assistant-step' ? 2 : flowKind === 'turn-process' ? 1 : 0;
+    }
     if (kind === 'tool') {
       if (flowKind === 'tool-call' || flowKind === 'tool-result' || flowKind === 'tool') return 2;
       return flowKind === 'assistant-step' ? 1 : 0;
@@ -1389,7 +1407,7 @@ DCS.startFindBar = function startFindBar(ctx) {
   function navigate(delta) {
     if (delta > 0) historyPager.cancel();
     if (getState().status === 'jumping') return;
-    if (historyIsHidden(dcsReadSessionHistory(ctx, currentSessionId()))) {
+    if (!activeFlow()) {
       rescan();
       return;
     }
@@ -1483,6 +1501,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     observedSessionId = sessionId;
     observedHistory = next;
     if (sessionChanged || epochChanged || (hidden && !wasHidden)) {
+      activeFlow();
       historyPager.cancel({ reset: true });
       dropHistoryMatches();
       if (activeJump && activeJump.sessionId === sessionId && activeJump.history
@@ -1648,8 +1667,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     return dcsReadHistoryWindow(ctx, sessionId).firstSeq;
   }
 
-  function jumpCoverage(token) {
-    const window = dcsReadHistoryWindow(ctx, token.sessionId);
+  function jumpCoverage(token, window = dcsReadHistoryWindow(ctx, token.sessionId)) {
     if (token.history && !dcsSameHistory(token.history, window)) return 'invalidated';
     if (token.history && window.availability === 'unavailable') return 'unavailable';
     if (window.binding && window.availability !== 'unavailable') token.history = window;
@@ -1692,21 +1710,44 @@ DCS.startFindBar = function startFindBar(ctx) {
     }
   }
 
-  function trackTargetRow(hit, needleSet, previous) {
-    if (previous && previous.row) {
-      if (previous.row.isConnected && DCS.dom.isRendered(previous.row)) return previous;
-      const key = previous.row.dataset ? previous.row.dataset.chatAnchorKey : undefined;
-      if (key) {
-        const flow = activeFlow();
-        const replacement = queryRowByAnchor(flow, key);
-        if (replacement && DCS.dom.isRendered(replacement)) {
-          return { row: replacement, matched: previous.matched };
-        }
-      }
+  function trackTargetRow(hit, needleSet, token, window) {
+    const flow = activeFlow();
+    if (!flow) return null;
+    if (token.targetSeq === null) return resolveTargetRow(hit, needleSet);
+    const rows = Array.from(flow.querySelectorAll(FIND_ROW_SELECTOR));
+    const turn = numberOrNull(hit.turn);
+    const chat = window.chat;
+    const rowHasTarget = (row) => {
+      const seq = row.dataset.chatReadingSeq;
+      const node = chat?.nodes?.get?.(row.dataset.chatNodeKey);
+      if (seq !== undefined && Number(seq) === token.targetSeq) return !chat?.nodes?.get || node !== undefined;
+      // A live Node update alone does not establish that the old DOM row
+      // adopted its new anchor. Require the public reading sequence to agree.
+      const readingSeq = node?.readingSeq ?? node?.anchorSeq;
+      return node?.anchorSeq === token.targetSeq && seq !== undefined && readingSeq === Number(seq);
+    };
+    const exact = pickBestRow(rows.filter((row) => rowHasTarget(row) && DCS.dom.isRendered(row)
+      && (rowKindScore(row, hit.kind) > 0 || hit.surface === 'log-only')), hit.kind);
+    if (exact) {
+      const needles = orderedNeedles(needleSet).concat(normalizeForMatch(normalizeQueryText(getState().query)));
+      const matched = needles.some((needle) => rowTextIncludes(exact, needle, hit.caseSensitive === true));
+      // A mounted shell can precede its text. Folded content already represented
+      // by a populated exact row can proceed to the disclosure handler.
+      if (matched || (FIND_COLLAPSED_KINDS.has(hit.kind) && exact.childNodes.length > 0)) return { row: exact, matched };
+      return null;
     }
-    const resolved = resolveTargetRow(hit, needleSet);
-    if (resolved && resolved.row && DCS.dom.isRendered(resolved.row)) return resolved;
-    return null;
+    const nodeKeys = turn === null ? undefined : chat?.locations?.getTurn?.(turn);
+    if (!nodeKeys?.length || !chat.nodes?.get) return null;
+    const nodes = nodeKeys.map((key) => chat.nodes.get(key));
+    if (nodes.some((node) => !node || node.anchorSeq === token.targetSeq || node.readingSeq === token.targetSeq)) return null;
+    // The assembled Turn has no node mapped to this sequence. Require its
+    // published Node seats to be present before offering a same-Turn preview.
+    const mounted = new Map(rows.filter((row) => row.isConnected && row.childNodes.length > 0)
+      .map((row) => [row.dataset.chatNodeKey, row.dataset.chatReadingSeq]));
+    if (!nodes.every((node) => mounted.has(node.key)
+      && mounted.get(node.key) === (node.readingSeq === null ? undefined : String(node.readingSeq ?? node.anchorSeq)))) return null;
+    const preview = pickFallbackRow(renderedRowsForTurn(flow, turn), hit.kind);
+    return preview ? { row: preview, matched: false } : null;
   }
 
   /**
@@ -1778,16 +1819,26 @@ DCS.startFindBar = function startFindBar(ctx) {
           finish({ ok: false, reason: 'timeout' });
           return;
         }
-        const coverage = jumpCoverage(token);
+        const history = dcsReadHistoryWindow(ctx, token.sessionId);
+        const coverage = jumpCoverage(token, history);
         if (coverage === 'unavailable' || coverage === 'invalidated') {
           finish({ ok: false, reason: coverage });
           return;
         }
-        if (coverage === 'covered' || coverage === 'exhausted' || coverage === 'unsupported') {
-          tracked = trackTargetRow(hit, needleSet, tracked);
+        if (coverage === 'covered') {
+          const next = trackTargetRow(hit, needleSet, token, history);
+          if (tracked?.row !== next?.row) landedAt = 0;
+          tracked = next;
+        } else if (coverage === 'exhausted' || coverage === 'unsupported') {
+          finish({ ok: false, reason: coverage });
+          return;
         } else {
           tracked = null;
           if (coverage === 'older' || coverage === 'busy' || coverage === 'not-ready') startHistoryLoad(token);
+          else if (coverage === 'ahead' || coverage === 'cached' || coverage === 'error') {
+            finish({ ok: false, reason: coverage });
+            return;
+          }
           const loadStatus = token.loadResult?.status;
           if (loadStatus && loadStatus !== 'covered' && loadStatus !== 'exhausted') {
             finish({ ok: false, reason: loadStatus });
@@ -2262,7 +2313,7 @@ DCS.startFindBar = function startFindBar(ctx) {
   async function maybeExpandJumpTarget(hit, token, needleSet, baseResult) {
     if (!tokenActive(token)) return baseResult;
     const coverage = jumpCoverage(token);
-    if (!['covered', 'exhausted', 'unsupported'].includes(coverage)) {
+    if (coverage !== 'covered' || !baseResult?.ok || !activeFlow()) {
       return { ok: false, reason: baseResult?.reason ?? coverage };
     }
     const baseMatched = Boolean(baseResult && baseResult.ok && baseResult.matched);
@@ -2276,7 +2327,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     const needsExpansion = !baseMatched || contextAmbiguous;
 
     let result = baseResult;
-    if (needsExpansion && turnRowsIncludingHidden(hit).length > 0) {
+    if (needsExpansion && (collapsedKind || token.targetSeq === null) && turnRowsIncludingHidden(hit).length > 0) {
       const expanded = await expandCollapsedTarget(hit, token, needleSet, baseRow);
       if (!tokenActive(token)) return result;
       if (expanded) {
@@ -2306,12 +2357,9 @@ DCS.startFindBar = function startFindBar(ctx) {
         ? isToolFlowRow(landedRow)
         : rowKindScore(landedRow, hit.kind) > 0
       : false;
-    const needsLoose =
-      !result ||
-      !result.ok ||
-      result.matched !== true ||
-      result.expandFailed === true ||
-      (hit.kind === 'tool' && !landedKindOk);
+    const needsLoose = FIND_COLLAPSED_KINDS.has(hit.kind)
+      && (!result || !result.ok || result.matched !== true || result.expandFailed === true
+        || (hit.kind === 'tool' && !landedKindOk));
     if (needsLoose) {
       const deadline = Date.now() + FIND_LOOSE_BUDGET_MS;
       const loose = locateLooseRow(hit, needleSet);
@@ -2427,7 +2475,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         showToast({ text: t('find.historyUnavailable'), tone: 'error' });
       } else if (token.loadResult?.error) {
         showToast({ text: t('find.failed', { message: errorText(token.loadResult.error) }), tone: 'error' });
-      } else if (['error', 'no-progress', 'busy', 'cached', 'not-ready', 'older'].includes(reason)) {
+      } else if (['error', 'no-progress', 'busy', 'cached', 'not-ready', 'older', 'ahead', 'timeout'].includes(reason)) {
         showToast({ text: t('find.historyRetry'), tone: 'error' });
       } else {
         showToast({ text: t('find.notFound'), tone: 'error' });
@@ -2435,6 +2483,11 @@ DCS.startFindBar = function startFindBar(ctx) {
       return;
     }
 
+    const flow = activeFlow();
+    if (!flow || jumpCoverage(token) !== 'covered' || !flow.contains(result.row)) {
+      applyJumpResult(token, { ok: false, reason: 'not-ready' }, hit);
+      return;
+    }
     findBarStore.update((snapshot) => ({
       ...snapshot,
       status: result.expandFailed ? 'landed' : result.matched ? 'landed' : 'not-found',
@@ -2858,7 +2911,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     // The older-navigation UI supplies a verified Chat commit and scan in the next phase.
     searchEarlier: ({ beyondWindow, checkPage }) => {
       const state = getState();
-      if (!state.open || state.status === 'jumping' || normalizeQueryText(state.query) === '') {
+      if (!state.open || state.status === 'jumping' || normalizeQueryText(state.query) === '' || !activeFlow()) {
         return Promise.resolve({ status: 'not-ready', pages: 0 });
       }
       return historyPager.searchEarlier({

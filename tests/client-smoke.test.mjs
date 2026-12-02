@@ -563,9 +563,18 @@ function historyFixture(options) {
   }
   const durable = (seq) => ({ type: 'event', event: { seq } })
   const transient = { type: 'transient', event: { seq: 80 } }
-  const messages = [transient, durable(100)]
+  const messages = [transient, durable(100), durable(150)]
   const groups = []
-  const chat = { order: [] }
+  const byKey = new Map()
+  const chat = {
+    order: [],
+    locations: { getTurn: () => chat.order },
+    nodes: { get: (key) => byKey.get(key), values: () => [...byKey.values()] },
+  }
+  const setNode = (key, anchorSeq, text) => {
+    if (!byKey.has(key)) chat.order = [...chat.order, key]
+    byKey.set(key, { key, anchorSeq, text })
+  }
   const views = { get: () => chat, grouped: () => ({ entries: groups }) }
   const sessionState = observable({
     openState: 'open', historyAvailability: 'confirmed', historyEpoch: 1,
@@ -586,7 +595,17 @@ function historyFixture(options) {
     assert.equal(owner, binding)
     return { snapshot: conversation }
   } }
-  const assemble = (firstSeq) => conversation.publish({ history: { firstSeq, reconciliation: 1 }, views })
+  const assemble = (firstSeq, reconciliation = conversation.getSnapshot().history.reconciliation) => {
+    conversation.publish({ history: { firstSeq, reconciliation }, views })
+  }
+  function replaceWindow(firstSeq, reconciliation) {
+    const entries = [durable(firstSeq), durable(150)]
+    eventSource.publish({
+      revision: eventSource.getSnapshot().revision + 1, entries, hasMore: true,
+      change: { kind: 'replace', entries },
+    })
+    assemble(firstSeq, reconciliation)
+  }
   function publishPage(seq, hasMore = true, { assembled = true, settled = true } = {}) {
     const previous = eventSource.getSnapshot()
     const entries = seq === null ? [] : [durable(seq)]
@@ -600,7 +619,7 @@ function historyFixture(options) {
   const makeSearch = (pager) => (checkPage, args) => pager.searchEarlier({
     sessionId: 's', scope: 'query', beyondWindow: true, checkPage, ...args,
   })
-  return { client, fake, ctx, dom, highlights, session, state, assemble, publishPage, list, makeSearch, chat, groups }
+  return { client, fake, ctx, dom, highlights, session, state, assemble, publishPage, list, makeSearch, chat, groups, setNode, replaceWindow }
 }
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
@@ -618,8 +637,10 @@ test('earlier search checks assembled pages in order and stops at the first rend
     const seq = requested.at(-1)
     publishPage(seq, true, { assembled: seq !== 70 })
   }
-  const checkPage = ({ before, after }) => {
-    assert.equal(after.chat, chat)
+  const checkPage = ({ before, after, range }) => {
+    assert.equal(after.chat.order, chat.order)
+    assert.equal(range.firstSeq, after.eventFirstSeq)
+    assert.equal(range.beforeSeq, before.eventFirstSeq)
     assert.equal(after.groupEntries, groups)
     assert.equal(after.eventFirstSeq, after.firstSeq)
     checked.push([before.firstSeq, after.firstSeq])
@@ -799,6 +820,7 @@ function renderTestRows(document) {
   flow.closest = (selector) => selector === '[data-conversation-session]' ? owner : null
   flow.getBoundingClientRect = () => rect
   flow.querySelectorAll = () => rows
+  flow.contains = (row) => rows.includes(row)
   document.querySelectorAll = (selector) => selector.includes('[data-chat-flow]') ? [flow] : []
   document.createTreeWalker = (row, _kind, filter) => {
     const text = row.childNodes.filter((node) => filter.acceptNode(node) === 1)
@@ -810,11 +832,13 @@ function renderTestRows(document) {
     getClientRects: () => [rect],
     getBoundingClientRect: () => rect,
   })
-  return (key, text) => {
+  const append = (key, seq, text) => {
     const row = document.createElement('div')
     row.dataset.chatTurn = '3'
     row.dataset.chatAnchorKey = key
-    row.dataset.chatKind = 'assistant'
+    row.dataset.chatFlowKind = 'assistant-step'
+    row.dataset.chatNodeKey = key
+    row.dataset.chatReadingSeq = String(seq)
     row.getClientRects = () => [rect]
     row.getBoundingClientRect = () => rect
     row.textContent = text
@@ -822,45 +846,180 @@ function renderTestRows(document) {
     rows.unshift(row)
     return row
   }
+  append.flow = flow
+  return append
 }
 
-test('find bar jumps past a visible same-turn fallback and clears matches on authority loss', async (t) => {
-  const { fake, client, ctx, session, state, publishPage, dom, highlights, list } = historyFixture({ fastJump: true })
+test('find bar waits for an exact DOM row even after assembly covers the indexed target', async (t) => {
+  const { fake, client, ctx, session, publishPage, dom, setNode } = historyFixture({ fastJump: true })
   const appendRow = renderTestRows(dom.document)
-  const later = appendRow('later', 'A later message in the same turn')
+  appendRow('later', 100, 'Another searchable target in the same turn')
+  setNode('later', 100)
   const calls = []
+  const requested = Promise.withResolvers()
   session.loadOlder = () => assert.fail('find bar sent an implicit ordinary page request')
   session.loadThrough = (seq) => {
     calls.push(seq)
     assert.equal(seq, 50)
+    setNode('target', 50)
     publishPage(seq)
-    appendRow('target', 'A searchable target appears here')
+    requested.resolve()
   }
   client.apply(ctx)
   t.after(() => fake.disposeAll())
   const findBar = client.DCS.findBarApi
-  findBar.openFindBar('later')
-  assert.equal(findBar.getState().matches.length, 1)
-  assert.equal(findBar.getState().matches[0].row, later)
-  state({ historyAvailability: 'cached' })
-  assert.equal(findBar.getState().matches.length, 1)
-  state({ historyAvailability: 'unavailable', historyEpoch: 2 })
-  assert.equal(findBar.getState().matches.length, 0)
-  assert.equal(highlights.has('dcs-find-match'), false)
-  assert.equal(highlights.has('dcs-find-current'), false)
-  findBar.openFindBar('later')
-  assert.equal(findBar.getState().matches.length, 0, 'stale DOM was still mounted after authority loss')
-
-  state({ historyAvailability: 'confirmed', historyEpoch: 3 })
-  list.publish({ byId: { other: { id: 'other', retainedBy: { mainView: 1 } } } })
-  assert.equal(findBar.getState().matches.length, 0)
-  list.publish({ byId: { s: { id: 's', retainedBy: { mainView: 1 } } } })
-  await findBar.jumpToHit({ sessionId: 's', seq: 50, turn: 3, kind: 'assistant',
-    query: 'searchable target', snippet: 'A searchable target appears here' })
-  assert.deepEqual(calls, [50])
+  let finished = false
+  const jump = findBar.jumpToHit({ sessionId: 's', seq: 50, turn: 3, kind: 'assistant',
+    query: 'searchable target', snippet: 'A searchable target appears here' }).finally(() => { finished = true })
+  await requested.promise
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(finished, false)
+  assert.equal(findBar.getState().status, 'jumping')
+  appendRow('target', 50, 'A searchable target appears here')
+  await jump
   const result = findBar.getState()
   assert.equal(result.status, 'landed')
   assert.equal(result.matches[result.currentIndex].row.dataset.chatAnchorKey, 'target')
   await new Promise((resolve) => setTimeout(resolve, 350))
   assert.deepEqual(calls, [50], 'jump finally must not top up history')
+})
+
+test('cached epoch changes suppress stale highlights until the old Chat detaches', (t) => {
+  const { fake, client, ctx, state, dom, highlights } = historyFixture()
+  const appendRow = renderTestRows(dom.document)
+  appendRow('same-key', 100, 'Old authorized text')
+  state({ historyAvailability: 'cached' })
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const findBar = client.DCS.findBarApi
+  findBar.openFindBar('authorized')
+  assert.equal(findBar.getState().matches.length, 1)
+  state({ historyEpoch: 2 })
+  findBar.openFindBar('authorized')
+  assert.equal(findBar.getState().matches.length, 0)
+  assert.equal(highlights.has('dcs-find-match'), false)
+  assert.equal(highlights.has('dcs-find-current'), false)
+  state({ historyAvailability: 'confirmed' })
+  findBar.openFindBar('authorized')
+  assert.equal(findBar.getState().matches.length, 0, 'a lifecycle transition cannot recommit the DOM')
+  appendRow.flow.remove()
+  const mount = renderTestRows(dom.document)
+  const fresh = mount('same-key', 100, 'Fresh authorized text')
+  findBar.openFindBar('authorized')
+  assert.equal(findBar.getState().matches.length, 1)
+  assert.equal(findBar.getState().matches[0].row, fresh)
+  state({ historyAvailability: 'unavailable', historyEpoch: 3 })
+  assert.equal(findBar.getState().matches.length, 0)
+  assert.equal(highlights.has('dcs-find-match'), false)
+})
+
+test('jump uses both durable bounds and ignores transient sequences', async () => {
+  const { client, ctx, state, session } = historyFixture()
+  session.loadThrough = () => assert.fail('a newer target must not pull older pages')
+  const jump = (seq) => client.dcsLoadJumpHistory(ctx, 's', seq, {
+    signal: new AbortController().signal, timeoutMs: 1000,
+  })
+  state({ historyAvailability: 'cached' })
+  assert.equal((await jump(100)).status, 'covered')
+  assert.equal((await jump(150)).status, 'covered')
+  assert.equal((await jump(170)).status, 'cached')
+  assert.equal((await jump(80)).status, 'cached')
+  state({ historyAvailability: 'confirmed' })
+  assert.equal((await jump(170)).status, 'ahead')
+})
+
+test('jump rechecks busy status and main view after progress callbacks, and bounds the in-flight wait', async () => {
+  const { client, ctx, session, state, list, publishPage } = historyFixture()
+  const request = Promise.withResolvers()
+  let called = 0
+  session.loadThrough = () => { called++; return request.promise }
+  const jump = (onProgress, timeoutMs = 1000) => client.dcsLoadJumpHistory(ctx, 's', 50, {
+    signal: new AbortController().signal, timeoutMs, onProgress,
+  })
+  const invalidated = await jump(() => list.publish({ byId: {} }))
+  assert.equal(invalidated.status, 'invalidated')
+  assert.equal(called, 0)
+  list.publish({ byId: { s: { id: 's', retainedBy: { mainView: 1 } } } })
+  let progress = 0
+  const wait = jump(() => {
+    if (progress++ === 0) state({ historyLoadStatus: 'pendingConsumption' })
+  }, 80)
+  await nextTurn()
+  assert.equal(called, 0)
+  publishPage(70)
+  assert.equal((await wait).status, 'timeout')
+  assert.equal(called, 1)
+  request.resolve()
+})
+
+test('an in-flight page from an old epoch does not block a new generation', async () => {
+  const { client, ctx, session, state, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const oldRequest = Promise.withResolvers()
+  session.loadOlder = () => oldRequest.promise
+  const old = search(() => assert.fail('stale page checked'))
+  await nextTurn()
+  state({ historyEpoch: 2 })
+  assert.equal((await old).status, 'invalidated')
+  session.loadOlder = () => publishPage(70)
+  assert.equal((await search(() => ({ status: 'match', match: 'fresh' }))).match, 'fresh')
+  oldRequest.resolve()
+})
+
+test('a replacement with an earlier cursor cannot be mistaken for a prepend', async () => {
+  const { client, ctx, session, replaceWindow, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  session.loadOlder = () => replaceWindow(70, 2)
+  const replaced = await search(() => assert.fail('replacement was treated as a page'))
+  assert.equal(replaced.reason, 'reconciled')
+  session.loadOlder = () => publishPage(40)
+  const next = await search(({ range }) => ({ status: 'match', match: range.beforeSeq }))
+  assert.equal(next.match, 70)
+})
+
+test('a replacement while checking rejects the old match', async () => {
+  const { client, ctx, session, replaceWindow, publishPage, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const pending = Promise.withResolvers()
+  session.loadOlder = () => publishPage(70)
+  const run = search(() => pending.promise)
+  await nextTurn()
+  replaceWindow(40, 2)
+  pending.resolve({ status: 'match', match: 'stale' })
+  const outcome = await run
+  assert.equal(outcome.reason, 'reconciled')
+  assert.equal(outcome.match, undefined)
+})
+
+test('concurrent prepends and same-key Chat updates require a fresh page check', async () => {
+  const { client, ctx, session, publishPage, setNode, makeSearch } = historyFixture()
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const first = Promise.withResolvers()
+  let firstPage
+  session.loadOlder = () => {
+    setNode('older', 70, 'previous text')
+    publishPage(70)
+  }
+  const run = search(({ after }) => {
+    firstPage = after
+    return first.promise
+  })
+  await nextTurn()
+  setNode('older', 70, 'updated text')
+  assert.equal(firstPage.chat.nodes[0].text, 'previous text')
+  first.resolve({ status: 'match', match: 'stale' })
+  assert.equal((await run).reason, 'unconfirmed')
+
+  session.loadOlder = () => assert.fail('unconfirmed range must be checked before pulling')
+  const second = Promise.withResolvers()
+  const retry = search(({ after }) => {
+    assert.equal(after.chat.nodes[0].text, 'updated text')
+    return second.promise
+  })
+  await nextTurn()
+  publishPage(40)
+  second.resolve({ status: 'match', match: 'superseded by host page' })
+  assert.equal((await retry).reason, 'unconfirmed')
+  const result = await search(({ range }) => ({ status: 'match', match: [range.firstSeq, range.beforeSeq] }))
+  assert.deepEqual([...result.match], [40, 100])
 })
