@@ -1492,20 +1492,24 @@ DCS.startFindBar = function startFindBar(ctx) {
   // stays pending until a public renderer can establish its text coverage.
   function markdownInline(source) {
     const tokens = [];
-    const pattern = /(\*\*|__|\*|_|`)([^\n]+?)\1|\[([^\]\n]+)\]\((https?:\/\/[^\s()]+)\)/gu;
+    const pattern = /(\*\*|\*|`)([^\n]+?)\1|(?<![\p{L}\p{N}_])(__|_)([^_\n]+?)\3(?![\p{L}\p{N}_])|\[([^\]\n]+)\]\((https?:\/\/[^\s()]+)\)/gu;
+    // CommonMark leaves an underscore between word characters literal.
+    const unsupported = (value) => /[\\`*\[\]<>$&~]|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/u.test(value);
     let start = 0;
     for (const match of source.matchAll(pattern)) {
       const plain = source.slice(start, match.index);
-      if (/[\\`*_\[\]<>$&~]/u.test(plain)) return null;
+      if (unsupported(plain)) return null;
       if (plain) tokens.push(plain);
-      const content = match[2] ?? match[3];
-      if (match[1] !== '`' && /[\\`*_\[\]<>$&~]/u.test(content)) return null;
-      const tag = match[4] ? 'A' : match[1] === '`' ? 'CODE' : match[1].length === 2 ? 'STRONG' : 'EM';
-      tokens.push([tag, content, match[4] ?? '']);
+      const delimiter = match[1] ?? match[3];
+      const content = match[2] ?? match[4] ?? match[5];
+      const href = match[6];
+      if (delimiter !== '`' && unsupported(content)) return null;
+      const tag = href ? 'A' : delimiter === '`' ? 'CODE' : delimiter.length === 2 ? 'STRONG' : 'EM';
+      tokens.push([tag, content, href ?? '']);
       start = match.index + match[0].length;
     }
     const rest = source.slice(start);
-    if (/[\\`*_\[\]<>$&~]/u.test(rest)) return null;
+    if (unsupported(rest)) return null;
     if (rest) tokens.push(rest);
     return tokens;
   }

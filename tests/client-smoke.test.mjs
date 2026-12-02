@@ -1399,10 +1399,10 @@ test('committed standard Markdown structure can confirm an empty page and then s
     const first = requests === 1
     const seq = first ? 70 : 40
     const key = first ? 'near' : 'far'
-    const text = first ? '# Heading\n\nUse **bold** and `code` or [link](https://example.test/a)' : 'Use **needle** here'
+    const text = first ? '# Heading\n\nE2E_PAGE_001 uses **bold**, _emphasis_, `code`, and [link](https://example.test/a)' : 'Use **needle** here'
     const row = mount(key, seq, '')
     giveMarkdownBody(dom.document, row, first ? [
-      ['h1', ['Heading']], ['p', ['Use ', ['strong', ['bold']], ' and ', ['code', ['code']], ' or ', ['a', ['link'], 'https://example.test/a']]],
+      ['h1', ['Heading']], ['p', ['E2E_PAGE_001 uses ', ['strong', ['bold']], ', ', ['em', ['emphasis']], ', ', ['code', ['code']], ', and ', ['a', ['link'], 'https://example.test/a']]],
     ] : [['p', ['Use ', ['strong', ['needle']], ' here']]])
     setNode(key, seq, undefined, { kind: 'assistant-step', data: { status: 'settled', blocks: [{ kind: 'text', text }] } })
     publishPage(seq)
