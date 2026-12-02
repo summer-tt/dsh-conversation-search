@@ -265,7 +265,6 @@ function dcsFindMatches(haystack, needle, options) {
       matches.push({ start: at, length: pin.length });
     }
     from = at + Math.max(1, pin.length);
-    if (matches.length > 5000) break;
   }
   return matches;
 }

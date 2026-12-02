@@ -543,7 +543,7 @@ test('apply is idempotent per context and leaves no listeners after dispose', ()
 })
 
 function historyFixture(options) {
-  const { definition, dom, highlights } = loadBundle(options)
+  const { definition, dom, highlights, windowListeners } = loadBundle(options)
   const client = definition.factory(makeRequire())
   const fake = createFakeContext()
   const { ctx } = fake
@@ -573,7 +573,7 @@ function historyFixture(options) {
   }
   const setNode = (key, anchorSeq, text) => {
     if (!byKey.has(key)) chat.order = [...chat.order, key]
-    byKey.set(key, { key, anchorSeq, text })
+    byKey.set(key, { key, anchorSeq, text, location: { turn: { turn: anchorSeq < 100 ? 1 : anchorSeq < 140 ? 2 : 3 } } })
   }
   const views = { get: () => chat, grouped: () => ({ entries: groups }) }
   const sessionState = observable({
@@ -619,7 +619,7 @@ function historyFixture(options) {
   const makeSearch = (pager) => (checkPage, args) => pager.searchEarlier({
     sessionId: 's', scope: 'query', beyondWindow: true, checkPage, ...args,
   })
-  return { client, fake, ctx, dom, highlights, session, state, assemble, publishPage, list, makeSearch, chat, groups, setNode, replaceWindow }
+  return { client, fake, ctx, dom, highlights, windowListeners, session, state, assemble, publishPage, list, makeSearch, chat, groups, setNode, replaceWindow }
 }
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
@@ -1074,3 +1074,147 @@ for (const expands of [true, false]) {
     }
   })
 }
+
+function findBarControls(fixture, t) {
+  const { client, fake, ctx, dom, windowListeners } = fixture
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const bar = client.DCS.findBarApi
+  const overlay = fake.registrations.find((entry) => entry.options.name === 'shell.overlay').component
+  const input = dom.document.createElement('input')
+  function controls() {
+    const controls = []
+    function collect(node) {
+      if (Array.isArray(node)) return node.forEach(collect)
+      if (!node || typeof node !== 'object') return
+      if (node.type === 'button' || node.type === 'input') controls.push(node)
+      node.children?.forEach(collect)
+    }
+    collect(overlay({}))
+    return controls
+  }
+  const key = (shiftKey) => {
+    controls().find((control) => control.type === 'input').props.ref(input)
+    for (const handler of windowListeners.get('keydown')) handler({ key: 'Enter', shiftKey, target: input, preventDefault() {} })
+  }
+  const previous = () => {
+    const button = controls().filter((control) => control.type === 'button')[0]
+    assert.equal(button.props.disabled, false)
+    button.props.onClick()
+  }
+  return { bar, key, previous }
+}
+
+async function waitForFind(predicate, timeout = 3000) {
+  const deadline = performance.now() + timeout
+  while (!predicate()) {
+    assert.ok(performance.now() < deadline, 'find state did not settle')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+test('Previous scans successive new pages and selects the nearest delayed match in DOM order', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'No tail hit here')
+  setNode('tail', 120)
+  const { bar, key } = findBarControls(fixture, t)
+  bar.openFindBar('needle')
+  assert.equal(bar.getState().matches.length, 0)
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    if (requests === 1) {
+      setNode('no-hit', 90)
+      publishPage(90)
+      mount('no-hit', 90, 'No match in this page')
+    } else if (requests === 2) {
+      setNode('nearest', 80)
+      setNode('earliest', 70)
+      publishPage(70)
+    } else assert.fail('search paged past the first matching page')
+  }
+  key(true)
+  await waitForFind(() => requests === 2)
+  assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
+  mount('nearest', 80, 'nearest needle')
+  await nextTurn()
+  assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
+  mount('earliest', 70, 'earliest needle')
+  await waitForFind(() => bar.getState().earlierStatus === '')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'nearest')
+  assert.equal(requests, 2)
+})
+
+test('a page with no verifiable Chat change stays pending and does not pull another page', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  renderTestRows(dom.document)('tail', 120, 'Only needle in the current window')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => { requests++; publishPage(70) }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  assert.equal(requests, 1)
+  assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'tail')
+})
+
+test('reverse navigation cancels an in-flight earlier search without selecting its result', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current needle')
+  setNode('tail', 120)
+  const { bar, key } = findBarControls(fixture, t)
+  const pending = Promise.withResolvers()
+  let requests = 0
+  session.loadOlder = async () => {
+    requests++
+    await pending.promise
+    setNode('older', 70)
+    publishPage(70)
+    mount('older', 70, 'Older needle')
+  }
+  bar.openFindBar('needle')
+  key(true)
+  await waitForFind(() => requests === 1)
+  key(false)
+  pending.resolve()
+  await nextTurn()
+  assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'tail')
+  key(true)
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'older')
+  assert.equal(requests, 1)
+})
+
+test('highlight budget does not truncate navigation or select from earlier history prematurely', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, highlights } = fixture
+  renderTestRows(dom.document)('many', 120, 'needle '.repeat(5100))
+  session.loadOlder = () => assert.fail('navigation stayed within the loaded range')
+  const { bar, key } = findBarControls(fixture, t)
+  bar.openFindBar('needle')
+  await waitForFind(() => bar.getState().matches.length === 5100)
+  assert.equal(highlights.get('dcs-find-match').ranges.length, 2000)
+  key(false)
+  await waitForFind(() => bar.getState().currentIndex === 1)
+  assert.equal(bar.getState().message, 'find.extra.matchLimit')
+})
+
+test('an unrelated live tail publication does not invalidate an older page check', async () => {
+  const { client, ctx, session, setNode, publishPage, makeSearch } = historyFixture()
+  setNode('boundary', 120, 'window edge')
+  setNode('tail', 150, 'old tail')
+  const pending = Promise.withResolvers()
+  session.loadOlder = () => { setNode('older', 70); publishPage(70) }
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))(() => pending.promise)
+  await nextTurn()
+  setNode('tail', 150, 'updated tail')
+  pending.resolve({ status: 'match', match: 'older' })
+  assert.equal((await search).match, 'older')
+})

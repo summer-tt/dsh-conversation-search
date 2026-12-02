@@ -108,12 +108,58 @@ function dcsSameBaseline(left, right) {
   return left.reconciliation === right.reconciliation && left.eventReplacement === right.eventReplacement;
 }
 
-function dcsSamePage(left, right) {
-  return left.eventFirstSeq === right.eventFirstSeq && left.firstSeq === right.firstSeq && dcsSameBaseline(left, right)
-    && dcsSameValues(left.chat?.order, right.chat?.order)
-    && dcsSameValues(left.chat?.nodes, right.chat?.nodes)
-    && dcsSameValues(left.groupEntries, right.groupEntries)
-    && dcsSameValues(left.chat?.groupSnapshots, right.chat?.groupSnapshots);
+function dcsPageImpact(before, after, range) {
+  if (!before.chat?.nodes || !after.chat?.nodes) return null;
+  const turnOf = (node) => node.location?.turn?.turn;
+  const inRange = (node) => [node.anchorSeq, node.readingSeq]
+    .some((seq) => Number.isFinite(seq) && seq >= range.firstSeq && (range.beforeSeq === null || seq < range.beforeSeq));
+  const turns = new Set(after.chat.nodes.filter(inRange).map(turnOf).filter(Number.isFinite));
+  // The previously partial first Turn can be regrouped by the prepend.
+  const firstOld = before.chat.nodes.filter((node) => Number.isFinite(turnOf(node)))
+    .reduce((first, node) => !first || turnOf(node) < turnOf(first) ? node : first, undefined);
+  if (firstOld) turns.add(turnOf(firstOld));
+  const old = new Map(before.chat.nodes.map((node) => [node.key, node]));
+  const next = new Map(after.chat.nodes.map((node) => [node.key, node]));
+  const relevant = (node) => inRange(node) || turns.has(turnOf(node));
+  const keys = new Set();
+  for (const nodes of [old, next]) {
+    for (const node of nodes.values()) if (relevant(node)) keys.add(node.key);
+  }
+  const groupsFor = (snapshot) => snapshot.chat.groupSnapshots?.filter((group) =>
+    group?.members?.some((member) => keys.has(member.key))) ?? [];
+  const oldGroups = groupsFor(before);
+  const newGroups = groupsFor(after);
+  const changed = [...keys].filter((key) => old.get(key) !== next.get(key));
+  const groupKeys = new Set([...oldGroups, ...newGroups].map((group) => group.key));
+  const groupOrder = (snapshot) => (snapshot.groupEntries ?? []).filter((entry) =>
+    entry.kind === 'node' ? keys.has(entry.key) : groupKeys.has(entry.key));
+  return {
+    keys,
+    changed,
+    old,
+    next,
+    oldGroups,
+    newGroups,
+    order: (after.chat.order ?? []).filter((key) => keys.has(key)),
+    entries: groupOrder(after),
+    regrouped: !dcsSameValues(oldGroups, newGroups),
+  };
+}
+
+function dcsSamePage(before, after, latest, range, impact) {
+  if (after.eventFirstSeq !== latest.eventFirstSeq || after.firstSeq !== latest.firstSeq || !dcsSameBaseline(after, latest)) return false;
+  if (!impact) return dcsSameValues(after.chat?.order, latest.chat?.order)
+    && dcsSameValues(after.chat?.nodes, latest.chat?.nodes)
+    && dcsSameValues(after.groupEntries, latest.groupEntries)
+    && dcsSameValues(after.chat?.groupSnapshots, latest.chat?.groupSnapshots);
+  const next = dcsPageImpact(before, latest, range);
+  const sameEntries = next?.entries.length === impact.entries.length && impact.entries.every((entry, index) => {
+    const other = next.entries[index];
+    return entry.kind === other.kind && entry.key === other.key && entry.groupPart === other.groupPart;
+  });
+  return Boolean(sameEntries && next.keys.size === impact.keys.size
+    && [...impact.keys].every((key) => next.keys.has(key) && next.next.get(key) === impact.next.get(key))
+    && dcsSameValues(impact.order, next.order) && dcsSameValues(impact.newGroups, next.newGroups));
 }
 
 function dcsSameHistory(left, right) {
@@ -339,6 +385,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
           if (typeof checkPage !== 'function') return finish('unsupported');
           const after = dcsCapturePage(window);
           const range = { firstSeq: after.eventFirstSeq, beforeSeq: before.eventFirstSeq };
+          const impact = dcsPageImpact(before, after, range);
           // Independently cancel the page observer when its deadline expires.
           const inspection = new AbortController();
           const abortInspection = () => inspection.abort();
@@ -346,7 +393,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
           let result;
           try {
             result = await dcsAwaitHistoryTask(
-              Promise.resolve().then(() => checkPage({ before, after, range, signal: inspection.signal, deadline })),
+              Promise.resolve().then(() => checkPage({ before, after, range, impact, signal: inspection.signal, deadline })),
               signal,
               remaining,
             );
@@ -361,7 +408,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
             checkpoint = null;
             return finish('continue', { reason: 'reconciled' });
           }
-          if (!dcsSamePage(after, dcsCapturePage(latest))) return finish('continue', { reason: 'unconfirmed' });
+          if (!dcsSamePage(before, after, dcsCapturePage(latest), range, impact)) return finish('continue', { reason: 'unconfirmed' });
           if (result?.status === 'match') {
             checkpoint.window = after;
             return finish('match', { match: result.match });
