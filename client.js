@@ -2328,6 +2328,10 @@ function dcsPageImpact(before, after, range) {
   const groupOrder = (snapshot) => (snapshot.groupEntries ?? []).filter((entry) =>
     entry.kind === 'node' ? keys.has(entry.key) : groupKeys.has(entry.key));
   return {
+    stable: dcsSameValues(before.chat.order, after.chat.order)
+      && dcsSameValues(before.chat.nodes, after.chat.nodes)
+      && dcsSameValues(before.groupEntries, after.groupEntries)
+      && dcsSameValues(before.chat.groupSnapshots, after.chat.groupSnapshots),
     keys,
     changed,
     old,
@@ -2351,7 +2355,7 @@ function dcsSamePage(before, after, latest, range, impact) {
     const other = next.entries[index];
     return entry.kind === other.kind && entry.key === other.key && entry.groupPart === other.groupPart;
   });
-  return Boolean(sameEntries && next.keys.size === impact.keys.size
+  return Boolean(sameEntries && (!impact.stable || next.stable) && next.keys.size === impact.keys.size
     && [...impact.keys].every((key) => next.keys.has(key) && next.next.get(key) === impact.next.get(key))
     && dcsSameValues(impact.order, next.order) && dcsSameValues(impact.newGroups, next.newGroups));
 }
@@ -2507,11 +2511,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     if (reset) checkpoint = null;
   }
 
-  function searchEarlier({ sessionId, scope, beyondWindow, checkPage }) {
+  function searchEarlier({ sessionId, scope, beyondWindow, checkPage, baseline }) {
     if (beyondWindow !== true) return Promise.resolve({ status: 'within-window', pages: 0 });
     if (active?.sessionId === sessionId && Object.is(active.scope, scope)) return active.promise;
     cancel();
-    const run = { sessionId, scope, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
+    const run = { sessionId, scope, baseline, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
     active = run;
     run.promise = Promise.resolve().then(() => search(run, checkPage)).finally(() => {
       if (active === run) active = null;
@@ -2550,7 +2554,8 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     async function searchPages() {
       if (!checkpoint || checkpoint.sessionId !== sessionId || !Object.is(checkpoint.scope, scope)
         || !dcsSameHistory(checkpoint.window, initial)) {
-        checkpoint = { sessionId, scope, window: initial };
+        if (run.baseline && !dcsSameHistory(run.baseline, initial)) return finish('invalidated');
+        checkpoint = { sessionId, scope, window: run.baseline ?? initial };
       }
       let before = checkpoint.window;
       let pendingCheck = false;
@@ -2608,8 +2613,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
             return finish('match', { match: result.match });
           }
           if (result?.status === 'error') return finish('error', { error: result.error });
-          if (result?.status !== 'empty' && result?.status !== 'checked') return finish('continue', { reason: 'unconfirmed' });
+          if (result?.status !== 'empty' && result?.status !== 'checked') {
+            return finish('continue', { reason: result?.reason ?? 'unconfirmed' });
+          }
           checkpoint.window = before = after;
+          result.onChecked?.();
           pendingCheck = false;
           continue;
         }
@@ -2739,6 +2747,7 @@ Object.assign(DCS.zh, {
   'find.earlierStart': '已到达会话开头',
   'find.earlierError': '加载更早历史失败。再次选择上一处可重试。',
   'find.earlierLimited': '当前只能查找已加载的消息',
+  'find.earlierReopen': '无法确认这页已更新。请重新打开聊天视图后继续查找。',
   'find.loadedNoResults': '已检查的消息中没有匹配',
   'find.historyRetry': '暂时无法加载到目标位置，请重试',
 });
@@ -2759,6 +2768,7 @@ Object.assign(DCS.en, {
   'find.earlierStart': 'Reached the start of the conversation',
   'find.earlierError': 'Could not load older history. Select Previous again to retry.',
   'find.earlierLimited': 'Only loaded messages are searchable right now',
+  'find.earlierReopen': 'Could not confirm this page updated. Reopen the chat view to continue searching.',
   'find.loadedNoResults': 'No matches in the messages checked',
   'find.historyRetry': 'Could not load the target position. Try again.',
 });
@@ -3218,15 +3228,20 @@ DCS.startFindBar = function startFindBar(ctx) {
 
   const needleCache = new Map();
   let highlightSupport = null;
+  let paintedRecords = null;
   const historyPager = dcsCreateHistoryPager(ctx);
   let earlierRun = null;
   let rowCache = new WeakMap();
   let rowCacheScope = '';
   let uncertainPage = false;
+  let earlierEvidence = null;
+  let checkedWindow = null;
+  let uncertainAttempts = 0;
   let domRevision = 0;
   let affectedDom = new WeakMap();
   let scanGeneration = 0;
   let scanPending = false;
+  const earlierDomWaiters = new Set();
   const historyDom = new WeakMap();
   const flowHistory = new WeakMap();
 
@@ -3339,6 +3354,7 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   function clearHighlights() {
+    paintedRecords = null;
     if (!highlightApi()) return;
     try {
       CSS.highlights.delete(FIND_HIGHLIGHT_MATCH);
@@ -3351,10 +3367,13 @@ DCS.startFindBar = function startFindBar(ctx) {
   function paintHighlights(records, current) {
     if (!highlightApi()) return;
     try {
-      if (records.length > 0) {
-        CSS.highlights.set(FIND_HIGHLIGHT_MATCH, new Highlight(...records.slice(0, FIND_MAX_MATCHES).map((record) => record.range).filter(Boolean)));
-      } else {
-        CSS.highlights.delete(FIND_HIGHLIGHT_MATCH);
+      if (paintedRecords !== records) {
+        if (records.length > 0) {
+          CSS.highlights.set(FIND_HIGHLIGHT_MATCH, new Highlight(...records.slice(0, FIND_MAX_MATCHES).map((record) => record.range).filter(Boolean)));
+        } else {
+          CSS.highlights.delete(FIND_HIGHLIGHT_MATCH);
+        }
+        paintedRecords = records;
       }
       const currentRange = current?.range;
       if (currentRange) {
@@ -4048,6 +4067,8 @@ DCS.startFindBar = function startFindBar(ctx) {
 
   async function scanInBatches(options = {}) {
     const generation = ++scanGeneration;
+    if (scanTimer !== null) clearTimeout(scanTimer);
+    scanTimer = null;
     const state = getState();
     const flow = activeFlow();
     if (!flow || normalizeQueryText(state.query) === '') {
@@ -4059,7 +4080,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       && getState().status !== 'jumping' && activeFlow() === flow && findScope(getState()) === scope;
     scanPending = true;
     try {
-      const rows = leafFlowRows(flow);
+      const rows = options.rows ?? leafFlowRows(flow);
       const records = [];
       const revision = domRevision;
       let started = performance.now();
@@ -4077,7 +4098,16 @@ DCS.startFindBar = function startFindBar(ctx) {
         if (latest.length !== rows.length || latest.some((row, index) => row !== rows[index])) return;
         if (options.match && (affectedDom.get(options.match.row) ?? 0) > revision) return;
       }
-      return rescan({ ...options, result: { records, truncated: records.length > FIND_MAX_MATCHES } });
+      const scanned = rescan({ ...options, result: { records, truncated: records.length > FIND_MAX_MATCHES } });
+      if (!options.earlierRun && !options.rows && !uncertainPage) {
+        const existing = checkedWindow;
+        const observed = dcsReadHistoryWindow(ctx, currentSessionId());
+        if (!existing || existing.flow !== flow || !dcsSameHistory(existing.window, observed)
+          || !dcsSameBaseline(existing.window, observed) || existing.window.eventFirstSeq === observed.eventFirstSeq) {
+          checkedWindow = captureCheckedWindow(flow) ?? existing;
+        }
+      }
+      return scanned;
     } finally {
       if (generation === scanGeneration) scanPending = false;
     }
@@ -4120,7 +4150,11 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (earlierRun && !reset) uncertainPage = true;
     earlierRun = null;
     historyPager.cancel({ reset });
-    if (reset) uncertainPage = false;
+    if (reset) {
+      uncertainPage = false;
+      earlierEvidence = null;
+      uncertainAttempts = 0;
+    }
     if (getState().earlierStatus) patchState({ earlierStatus: '' });
   }
 
@@ -4129,47 +4163,152 @@ DCS.startFindBar = function startFindBar(ctx) {
       && (left.row === right.row || (left.rowKey && left.rowKey === right.rowKey));
   }
 
-  async function checkEarlierPage(run, { impact, signal }) {
-    if (!impact || impact.changed.length === 0) return { status: 'unconfirmed' };
-    // The current host exposes anchors for new seats. The same anchor on an
-    // existing Node or group does not establish that its new content committed.
-    if (impact.changed.some((key) => impact.old.has(key))
-      || (impact.regrouped && impact.oldGroups.some((group) => !impact.newGroups.includes(group)))) {
-      return { status: 'unconfirmed' };
+  function rowContentMatchesNode(row, node) {
+    if (!node) return false;
+    const part = row.dataset.chatGroupPart;
+    if (node.kind === 'turn-tail') {
+      return row.querySelector('[data-turn-tail]')?.getAttribute('data-turn-tail') === String(node.data.turn);
     }
-    const added = new Set(impact.changed);
+    if (node.kind === 'turn-process') {
+      const button = row.querySelector('[data-turn-process]');
+      return button?.getAttribute('data-turn-process') === String(node.data.turn)
+        && button.getAttribute('data-turn-process-messages') === String(node.data.messageCount)
+        && button.getAttribute('data-turn-process-tool-calls') === String(node.data.toolCallCount)
+        && button.getAttribute('data-turn-process-subagents') === String(node.data.subagentCount);
+    }
+    let text;
+    if (typeof node.data?.text === 'string') text = node.data.text;
+    else if (node.kind === 'assistant-step' && node.data?.status === 'settled') {
+      const blocks = node.data.blocks.filter((block) => block.kind !== 'tool-call'
+        && (part === 'reasoning' ? block.kind === 'reasoning' : part !== 'response' || block.kind !== 'reasoning'));
+      if (!blocks.length || blocks.some((block) => block.kind !== 'text' || typeof block.text !== 'string')) return false;
+      text = blocks.map((block) => block.text).join(' ');
+    } else if ((node.kind === 'user' || node.kind === 'steering') && Array.isArray(node.data?.content)) {
+      const content = node.data.content;
+      if (!content.length || content.some((block) => block.type !== 'text' || typeof block.text !== 'string')) return false;
+      text = content.map((block) => block.text).join(' ');
+    }
+    // Compare simple text with the actual visible text. Markdown or other
+    // custom rendering whose text differs cannot prove a negative result.
+    const expected = normalizeQueryText(text ?? '');
+    return expected !== '' && normalizeQueryText(collectRowRaw(row)).includes(expected);
+  }
+
+  function captureCheckedWindow(flow) {
+    const window = dcsReadHistoryWindow(ctx, currentSessionId());
+    if (!window.assembled || window.firstSeq !== window.eventFirstSeq || !window.chat?.order || !window.chat.nodes?.get) return null;
+    const rows = Array.from(flow.querySelectorAll(FIND_ROW_SELECTOR));
+    const mounted = new Set(rows.map((row) => row.dataset.chatNodeKey).filter(Boolean));
+    if (!window.chat.order.every((key) => mounted.has(key))) return null;
+    // Existing content is searched from the DOM. This baseline only proves
+    // coverage of the currently assembled seats. Earlier pages additionally
+    // require body evidence before the pager can advance past them.
+    return { flow, window: dcsCapturePage(window), rows: captureEarlierRows(flow) };
+  }
+
+  function captureEarlierRows(flow) {
+    return new Map(leafFlowRows(flow).map((row) => [row.dataset.chatAnchorKey, {
+      row,
+      revision: affectedDom.get(row),
+      readingSeq: row.dataset.chatReadingSeq,
+    }]));
+  }
+
+  function waitForEarlierDom(signal) {
+    if (!observer) return nextScanFrame();
+    return new Promise((resolve) => {
+      const wake = () => {
+        earlierDomWaiters.delete(wake);
+        signal.removeEventListener('abort', wake);
+        resolve();
+      };
+      earlierDomWaiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+      if (signal.aborted) wake();
+    });
+  }
+
+  async function checkEarlierPage(run, { impact, signal }) {
+    if (!impact) return { status: 'unconfirmed', reason: 'render-unsupported' };
+    if (impact.changed.length === 0 && impact.stable) {
+      // Let the observer deliver mutations queued in the publication tick.
+      await nextScanFrame();
+      if (signal.aborted || earlierRun !== run || activeFlow() !== run.flow) return { status: 'unconfirmed' };
+      // Identical public order, Nodes, and groups mean the page cannot have
+      // published new searchable rows. Compare the existing seats as well.
+      const mounted = captureEarlierRows(run.flow);
+      const before = run.evidence.rows;
+      const stable = before.size === mounted.size && [...before].every(([key, seat]) => {
+        const current = mounted.get(key);
+        return current?.row === seat.row && current.revision === seat.revision;
+      });
+      return { status: stable ? 'empty' : 'unconfirmed' };
+    }
+    if (impact.changed.some((key) => !impact.next.has(key))
+      || (impact.regrouped && impact.oldGroups.some((group) => !impact.newGroups.includes(group)))) {
+      return { status: 'unconfirmed', reason: 'render-unsupported' };
+    }
+    const changed = new Set(impact.changed);
     const expected = new Set();
     const referenceKey = (entry) => entry.groupPart && entry.groupPart !== 'response'
       ? JSON.stringify([entry.key, entry.groupPart]) : entry.key;
     if (impact.entries.length > 0) {
       const grouped = new Map(impact.newGroups.map((group) => [group.key, group]));
       for (const entry of impact.entries) {
-        if (entry.kind === 'node' && added.has(entry.key)) expected.add(referenceKey(entry));
+        if (entry.kind === 'node' && changed.has(entry.key)) expected.add(referenceKey(entry));
         if (entry.kind === 'group') {
           for (const member of grouped.get(entry.key)?.members ?? []) {
-            if (added.has(member.key)) expected.add(referenceKey(member));
+            if (changed.has(member.key)) expected.add(referenceKey(member));
           }
         }
       }
     } else {
-      for (const key of impact.order) if (added.has(key)) expected.add(key);
+      for (const key of impact.order) if (changed.has(key)) expected.add(key);
     }
-    if (expected.size === 0) return { status: 'unconfirmed' };
+    if (expected.size === 0) return { status: 'unconfirmed', reason: 'render-unsupported' };
     while (!signal.aborted && earlierRun === run && activeFlow() === run.flow) {
       const rows = leafFlowRows(run.flow);
-      const mounted = rows.filter((row) => expected.has(row.dataset.chatAnchorKey) && row.isConnected
-        && row.childNodes.length > 0 && (DCS.dom.isRendered(row) || row.closest('[hidden="until-found"]')));
+      const mounted = rows.filter((row) => {
+        const key = row.dataset.chatAnchorKey;
+        if (!expected.has(key) || !row.isConnected || row.childNodes.length === 0
+          || !(DCS.dom.isRendered(row) || row.closest('[hidden="until-found"]'))) return false;
+        const nodeKey = row.dataset.chatNodeKey;
+        const node = impact.next.get(nodeKey);
+        if (!node) return false;
+        const seq = node.readingSeq === null ? undefined : String(node.readingSeq ?? node.anchorSeq);
+        if (row.dataset.chatReadingSeq !== seq) return false;
+        if (!impact.old.has(nodeKey)) return !run.evidence.rows.has(key);
+        const previous = run.evidence.rows.get(key);
+        if (!previous) return false;
+        // A new seat, or a changed public reading sequence on this same seat,
+        // proves that React reached this Node. Text-only replacement requires
+        // its own observable content evidence below.
+        if (previous.row !== row || previous.readingSeq !== seq) return true;
+        return (affectedDom.get(row) ?? 0) > (previous.revision ?? 0)
+          && rowContentMatchesNode(row, node) && !rowContentMatchesNode(row, impact.old.get(nodeKey));
+      });
       if (mounted.length === expected.size && new Set(mounted.map((row) => row.dataset.chatAnchorKey)).size === expected.size) {
         const inspected = new Map(mounted.map((row) => [row, { revision: affectedDom.get(row), visible: DCS.dom.isRendered(row) }]));
         const found = [];
         let sliceStart = performance.now();
+        let complete = true;
         for (const row of mounted) {
           if (signal.aborted || earlierRun !== run) return { status: 'unconfirmed' };
-          for (const record of cachedRowMatches(row, run.state, run.scope)) found.push(record);
+          rowCache.delete(row);
+          const records = cachedRowMatches(row, run.state, run.scope);
+          if (DCS.dom.isRendered(row) && !rowContentMatchesNode(row, impact.next.get(row.dataset.chatNodeKey))) {
+            complete = false;
+            break;
+          }
+          for (const record of records) found.push(record);
           if (performance.now() - sliceStart >= 8) {
             await nextScanFrame();
             sliceStart = performance.now();
           }
+        }
+        if (!complete) {
+          await waitForEarlierDom(signal);
+          continue;
         }
         const latest = leafFlowRows(run.flow).filter((row) => expected.has(row.dataset.chatAnchorKey));
         if (signal.aborted || earlierRun !== run || activeFlow() !== run.flow
@@ -4181,17 +4320,30 @@ DCS.startFindBar = function startFindBar(ctx) {
         const anchorIndex = anchor ? rows.findIndex((row) => row === anchor.row || row.dataset.chatAnchorKey === anchor.rowKey) : rows.length;
         if (anchorIndex < 0) return { status: 'unconfirmed' };
         const olderRows = new Set(rows.slice(0, anchorIndex));
-        const earlier = found.filter((record) => olderRows.has(record.row));
-        return earlier.length > 0 ? { status: 'match', match: earlier.at(-1) } : { status: 'checked' };
+        const earlier = found.filter((record) => olderRows.has(record.row)
+          || (anchor && record.row === rows[anchorIndex] && record.rawStart < anchor.rawStart));
+        if (earlier.length > 0) return { status: 'match', match: earlier.at(-1) };
+        const verified = captureEarlierRows(run.flow);
+        return { status: 'checked', onChecked: () => { run.evidence.rows = verified; } };
       }
-      await nextScanFrame();
+      await waitForEarlierDom(signal);
     }
     return { status: 'unconfirmed' };
   }
 
   async function runEarlier(flow, state) {
     if (earlierRun) return;
-    const run = { flow, state, scope: findScope(state), anchor: currentRecord() };
+    const observed = dcsReadHistoryWindow(ctx, currentSessionId());
+    const baseline = checkedWindow?.flow === flow && dcsSameHistory(checkedWindow.window, observed) ? checkedWindow : null;
+    if (!baseline) {
+      patchState({ earlierStatus: 'find.earlierReopen' });
+      return;
+    }
+    const scope = findScope(state);
+    if (!earlierEvidence || earlierEvidence.flow !== flow || earlierEvidence.scope !== scope || !uncertainPage) {
+      earlierEvidence = { flow, scope, rows: baseline.rows };
+    }
+    const run = { flow, state, scope, anchor: currentRecord(), evidence: earlierEvidence };
     earlierRun = run;
     scanGeneration += 1;
     if (scanTimer !== null) clearTimeout(scanTimer);
@@ -4200,7 +4352,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     let result;
     try {
       result = await historyPager.searchEarlier({
-        sessionId: currentSessionId(), scope: run.scope, beyondWindow: true,
+        sessionId: currentSessionId(), scope: run.scope, beyondWindow: true, baseline: baseline.window,
         checkPage: (page) => checkEarlierPage(run, page),
       });
     } catch (error) {
@@ -4218,17 +4370,21 @@ DCS.startFindBar = function startFindBar(ctx) {
         uncertainPage = result.reason !== 'budget';
         if (!uncertainPage) await scanInBatches({ previousRecord: run.anchor, previousIndex: state.currentIndex, earlierRun: run });
         if (!isCurrent()) return;
-        patchState({ earlierStatus: 'find.earlierContinue' });
+        uncertainAttempts = uncertainPage ? uncertainAttempts + 1 : 0;
+        const reopen = result.reason === 'render-unsupported' || result.reason === 'reconciled' || uncertainAttempts > 1;
+        patchState({ earlierStatus: reopen ? 'find.earlierReopen' : 'find.earlierContinue' });
         return;
       }
       if (result.status === 'match' || result.status === 'exhausted') {
         uncertainPage = false;
+        uncertainAttempts = 0;
         const scanned = await scanInBatches({ previousRecord: run.anchor, previousIndex: state.currentIndex, earlierRun: run, match: result.match });
         if (!isCurrent()) return;
         if (!scanned) {
           patchState({ earlierStatus: 'find.earlierContinue' });
           return;
         }
+        checkedWindow = captureCheckedWindow(flow) ?? checkedWindow;
         if (result.status === 'match') {
           const index = currentRecords.findIndex((record) => sameMatch(record, result.match));
           if (index >= 0) setCurrentIndex(index, true);
@@ -4255,6 +4411,11 @@ DCS.startFindBar = function startFindBar(ctx) {
       return;
     }
     if (earlierRun) return;
+    if (uncertainPage && delta > 0) {
+      const rows = [...(checkedWindow?.rows.values() ?? [])].map(({ row }) => row).filter((row) => row.isConnected && flow.contains(row));
+      const previousIndex = getState().currentIndex;
+      await scanInBatches({ rows, previousRecord: currentRecord(), previousIndex, keepUnselected: previousIndex < 0 });
+    }
     if (!uncertainPage && (scanPending || scanTimer !== null || currentRecords.some((record) => !record.row.isConnected))) {
       const previousIndex = getState().currentIndex;
       if (scanTimer !== null) clearTimeout(scanTimer);
@@ -4290,6 +4451,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       observer = null;
     }
     observedFlow = null;
+    for (const wake of earlierDomWaiters) wake();
   }
 
   function ensureObserver() {
@@ -4313,6 +4475,7 @@ DCS.startFindBar = function startFindBar(ctx) {
           }
         }
       }
+      for (const wake of earlierDomWaiters) wake();
       if (!getState().open || getState().status === 'jumping' || earlierRun || uncertainPage) return;
       scheduleRescan(FIND_MUTATION_DEBOUNCE_MS);
     });
@@ -4345,6 +4508,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     currentRecords = [];
     rowCache = new WeakMap();
     affectedDom = new WeakMap();
+    checkedWindow = null;
     clearHighlights();
     clearFlash();
     findBarStore.update((state) => ({ ...state, matches: [], currentIndex: -1 }));
@@ -4413,6 +4577,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     observeHistory();
     const flow = activeFlow();
     if (flow !== observedFlow) {
+      if (uncertainPage && flow && earlierEvidence?.flow !== flow) cancelEarlier({ reset: true });
       ensureObserver();
       if (scanTimer === null) scheduleRescan(0);
     }
@@ -4870,6 +5035,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     currentRecords = [];
     rowCache = new WeakMap();
     affectedDom = new WeakMap();
+    checkedWindow = null;
     clearHighlights();
     clearFlash();
     findBarStore.update((snapshot) => ({

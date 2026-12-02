@@ -320,6 +320,7 @@ function loadBundle({ fastJump = false } = {}) {
   let captured = null
   const dom = createFakeDom()
   const windowListeners = new Map()
+  const mutationListeners = new Set()
   const window = {
     __ModuleLoader__: {
       load(definition) {
@@ -380,8 +381,9 @@ function loadBundle({ fastJump = false } = {}) {
     Node: { TEXT_NODE: 3, ELEMENT_NODE: 1 },
     NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     MutationObserver: class {
-      observe() {}
-      disconnect() {}
+      constructor(callback) { this.callback = callback }
+      observe() { mutationListeners.add(this.callback) }
+      disconnect() { mutationListeners.delete(this.callback) }
       takeRecords() {
         return []
       }
@@ -416,7 +418,7 @@ function loadBundle({ fastJump = false } = {}) {
   sandbox.globalThis = sandbox
   vm.createContext(sandbox)
   vm.runInContext(instrumented, sandbox, { filename: 'client.js' })
-  return { definition: captured, sandbox, dom, windowListeners, highlights }
+  return { definition: captured, sandbox, dom, windowListeners, highlights, mutate: (records) => mutationListeners.forEach((notify) => notify(records)) }
 }
 
 function makeRequire() {
@@ -543,7 +545,7 @@ test('apply is idempotent per context and leaves no listeners after dispose', ()
 })
 
 function historyFixture(options) {
-  const { definition, dom, highlights, windowListeners } = loadBundle(options)
+  const { definition, dom, highlights, windowListeners, mutate } = loadBundle(options)
   const client = definition.factory(makeRequire())
   const fake = createFakeContext()
   const { ctx } = fake
@@ -573,7 +575,7 @@ function historyFixture(options) {
   }
   const setNode = (key, anchorSeq, text) => {
     if (!byKey.has(key)) chat.order = [...chat.order, key]
-    byKey.set(key, { key, anchorSeq, text, location: { turn: { turn: anchorSeq < 100 ? 1 : anchorSeq < 140 ? 2 : 3 } } })
+    byKey.set(key, { key, anchorSeq, text, data: { text }, location: { turn: { turn: anchorSeq < 100 ? 1 : anchorSeq < 140 ? 2 : 3 } } })
   }
   const views = { get: () => chat, grouped: () => ({ entries: groups }) }
   const sessionState = observable({
@@ -619,7 +621,7 @@ function historyFixture(options) {
   const makeSearch = (pager) => (checkPage, args) => pager.searchEarlier({
     sessionId: 's', scope: 'query', beyondWindow: true, checkPage, ...args,
   })
-  return { client, fake, ctx, dom, highlights, windowListeners, session, state, assemble, publishPage, list, makeSearch, chat, groups, setNode, replaceWindow }
+  return { client, fake, ctx, dom, highlights, windowListeners, mutate, session, state, assemble, publishPage, list, makeSearch, chat, groups, setNode, replaceWindow }
 }
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
@@ -843,6 +845,7 @@ function renderTestRows(document) {
     row.getClientRects = () => [rect]
     row.getBoundingClientRect = () => rect
     row.contains = () => false
+    row.closest = (selector) => selector.includes('[data-chat-anchor-key]') ? row : null
     row.textContent = text
     row.childNodes.push({ nodeValue: text, parentElement: row })
     rows.unshift(row)
@@ -1115,7 +1118,7 @@ async function waitForFind(predicate, timeout = 3000) {
 
 test('Previous scans successive new pages and selects the nearest delayed match in DOM order', async (t) => {
   const fixture = historyFixture()
-  const { dom, session, setNode, publishPage } = fixture
+  const { dom, session, setNode, publishPage, mutate } = fixture
   const mount = renderTestRows(dom.document)
   mount('tail', 120, 'No tail hit here')
   setNode('tail', 120)
@@ -1126,12 +1129,12 @@ test('Previous scans successive new pages and selects the nearest delayed match 
   session.loadOlder = () => {
     requests++
     if (requests === 1) {
-      setNode('no-hit', 90)
+      setNode('no-hit', 90, 'No match in this page')
       publishPage(90)
       mount('no-hit', 90, 'No match in this page')
     } else if (requests === 2) {
-      setNode('nearest', 80)
-      setNode('earliest', 70)
+      setNode('nearest', 80, 'nearest needle')
+      setNode('earliest', 70, 'earliest needle')
       publishPage(70)
     } else assert.fail('search paged past the first matching page')
   }
@@ -1139,29 +1142,83 @@ test('Previous scans successive new pages and selects the nearest delayed match 
   await waitForFind(() => requests === 2)
   assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
   mount('nearest', 80, 'nearest needle')
+  mutate([{ type: 'childList', target: mount.flow }])
   await nextTurn()
   assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
   mount('earliest', 70, 'earliest needle')
+  mutate([{ type: 'childList', target: mount.flow }])
   await waitForFind(() => bar.getState().earlierStatus === '')
   assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'nearest')
   assert.equal(requests, 2)
 })
 
-test('a page with no verifiable Chat change stays pending and does not pull another page', async (t) => {
+test('metadata-only history advances to the next page when public Chat and DOM remain unchanged', async (t) => {
   const fixture = historyFixture()
   const { dom, session, setNode, publishPage } = fixture
-  renderTestRows(dom.document)('tail', 120, 'Only needle in the current window')
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Only needle in the current window')
   setNode('tail', 120)
   const { bar, previous } = findBarControls(fixture, t)
   let requests = 0
-  session.loadOlder = () => { requests++; publishPage(70) }
+  session.loadOlder = () => {
+    requests++
+    if (requests === 1) publishPage(70)
+    else if (requests === 2) {
+      setNode('older', 40, 'Older needle')
+      publishPage(40)
+      mount('older', 40, 'Older needle')
+    } else assert.fail('search continued past the match')
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'older')
+  assert.equal(requests, 2)
+})
+
+test('a same-key history row waits for the new reading sequence and scans the committed content', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage, mutate } = fixture
+  const mount = renderTestRows(dom.document)
+  const partial = mount('partial', 110, 'Original text')
+  setNode('partial', 110)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    setNode('partial', 70, 'Committed needle')
+    publishPage(70)
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => requests === 1)
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().earlierStatus, 'find.earlierSearching')
+  partial.dataset.chatReadingSeq = '70'
+  partial.childNodes[0].nodeValue = 'Committed needle'
+  mutate([{ type: 'childList', target: mount.flow }])
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'partial')
+  assert.equal(requests, 1)
+})
+
+test('an unmapped page offers a chat remount instead of asking for repeated blind retries', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage } = fixture
+  renderTestRows(dom.document)('tail', 120, 'Current needle')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  session.loadOlder = () => {
+    requests++
+    setNode('tail', 120, 'Changed without a mappable renderer')
+    publishPage(70)
+  }
   bar.openFindBar('needle')
   previous()
   await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
   previous()
-  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierReopen')
   assert.equal(requests, 1)
-  assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'tail')
 })
 
 test('reverse navigation cancels an in-flight earlier search without selecting its result', async (t) => {
@@ -1176,7 +1233,7 @@ test('reverse navigation cancels an in-flight earlier search without selecting i
   session.loadOlder = async () => {
     requests++
     await pending.promise
-    setNode('older', 70)
+    setNode('older', 70, 'Older needle')
     publishPage(70)
     mount('older', 70, 'Older needle')
   }
@@ -1201,8 +1258,12 @@ test('highlight budget does not truncate navigation or select from earlier histo
   bar.openFindBar('needle')
   await waitForFind(() => bar.getState().matches.length === 5100)
   assert.equal(highlights.get('dcs-find-match').ranges.length, 2000)
+  const createRange = dom.document.createRange
+  let allocated = 0
+  dom.document.createRange = () => { allocated++; return createRange() }
   key(false)
   await waitForFind(() => bar.getState().currentIndex === 1)
+  assert.ok(allocated <= 2, `${allocated} Range allocations for one navigation`)
   assert.equal(bar.getState().message, 'find.extra.matchLimit')
 })
 
@@ -1211,10 +1272,80 @@ test('an unrelated live tail publication does not invalidate an older page check
   setNode('boundary', 120, 'window edge')
   setNode('tail', 150, 'old tail')
   const pending = Promise.withResolvers()
-  session.loadOlder = () => { setNode('older', 70); publishPage(70) }
+  session.loadOlder = () => { setNode('older', 70, 'Older needle'); publishPage(70) }
   const search = makeSearch(client.dcsCreateHistoryPager(ctx))(() => pending.promise)
   await nextTurn()
   setNode('tail', 150, 'updated tail')
   pending.resolve({ status: 'match', match: 'older' })
   assert.equal((await search).match, 'older')
+})
+
+test('Previous checks a host-published page before starting a more distant request', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage, mutate } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, key } = findBarControls(fixture, t)
+  bar.openFindBar('needle')
+  setNode('near', 70, 'Nearest needle')
+  publishPage(70)
+  let requests = 0
+  session.loadOlder = () => { requests++; assert.fail('skipped a host-published page') }
+  key(true)
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierSearching')
+  assert.equal(requests, 0)
+  mount('near', 70, 'Nearest needle')
+  mutate([{ type: 'childList', target: mount.flow }])
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
+  assert.equal(requests, 0)
+})
+
+test('a mounted placeholder for an older message cannot establish an empty page', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, publishPage, mutate } = fixture
+  const mount = renderTestRows(dom.document)
+  mount('tail', 120, 'Current message')
+  setNode('tail', 120)
+  const { bar, previous } = findBarControls(fixture, t)
+  let requests = 0
+  let near
+  session.loadOlder = () => {
+    requests++
+    assert.equal(requests, 1)
+    setNode('near', 70, 'Nearest needle')
+    publishPage(70)
+    near = mount('near', 70, 'Loading content')
+  }
+  bar.openFindBar('needle')
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierReopen' || bar.getState().earlierStatus === 'find.earlierContinue')
+  assert.equal(requests, 1)
+  near.childNodes[0].nodeValue = 'Nearest needle'
+  mutate([{ type: 'childList', target: mount.flow }])
+  previous()
+  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
+  assert.equal(requests, 1)
+})
+
+test('later navigation rechecks updated rows in the confirmed window during cancellation', async (t) => {
+  const fixture = historyFixture()
+  const { dom, session, setNode, mutate } = fixture
+  const mount = renderTestRows(dom.document)
+  const later = mount('later', 150, 'Stale needle')
+  mount('current', 120, 'Current needle')
+  setNode('later', 150)
+  setNode('current', 120)
+  const { bar, key } = findBarControls(fixture, t)
+  const pending = Promise.withResolvers()
+  session.loadOlder = () => pending.promise
+  t.after(() => pending.resolve())
+  bar.openFindBar('needle')
+  key(true)
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierSearching')
+  later.childNodes[0].nodeValue = 'The stream replaced the match'
+  mutate([{ type: 'characterData', target: { nodeType: 3, parentElement: later } }])
+  key(false)
+  await waitForFind(() => bar.getState().matches.length === 1)
+  assert.equal(bar.getState().matches[bar.getState().currentIndex].rowKey, 'current')
 })

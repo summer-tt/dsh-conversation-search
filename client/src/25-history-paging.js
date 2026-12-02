@@ -134,6 +134,10 @@ function dcsPageImpact(before, after, range) {
   const groupOrder = (snapshot) => (snapshot.groupEntries ?? []).filter((entry) =>
     entry.kind === 'node' ? keys.has(entry.key) : groupKeys.has(entry.key));
   return {
+    stable: dcsSameValues(before.chat.order, after.chat.order)
+      && dcsSameValues(before.chat.nodes, after.chat.nodes)
+      && dcsSameValues(before.groupEntries, after.groupEntries)
+      && dcsSameValues(before.chat.groupSnapshots, after.chat.groupSnapshots),
     keys,
     changed,
     old,
@@ -157,7 +161,7 @@ function dcsSamePage(before, after, latest, range, impact) {
     const other = next.entries[index];
     return entry.kind === other.kind && entry.key === other.key && entry.groupPart === other.groupPart;
   });
-  return Boolean(sameEntries && next.keys.size === impact.keys.size
+  return Boolean(sameEntries && (!impact.stable || next.stable) && next.keys.size === impact.keys.size
     && [...impact.keys].every((key) => next.keys.has(key) && next.next.get(key) === impact.next.get(key))
     && dcsSameValues(impact.order, next.order) && dcsSameValues(impact.newGroups, next.newGroups));
 }
@@ -313,11 +317,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     if (reset) checkpoint = null;
   }
 
-  function searchEarlier({ sessionId, scope, beyondWindow, checkPage }) {
+  function searchEarlier({ sessionId, scope, beyondWindow, checkPage, baseline }) {
     if (beyondWindow !== true) return Promise.resolve({ status: 'within-window', pages: 0 });
     if (active?.sessionId === sessionId && Object.is(active.scope, scope)) return active.promise;
     cancel();
-    const run = { sessionId, scope, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
+    const run = { sessionId, scope, baseline, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
     active = run;
     run.promise = Promise.resolve().then(() => search(run, checkPage)).finally(() => {
       if (active === run) active = null;
@@ -356,7 +360,8 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     async function searchPages() {
       if (!checkpoint || checkpoint.sessionId !== sessionId || !Object.is(checkpoint.scope, scope)
         || !dcsSameHistory(checkpoint.window, initial)) {
-        checkpoint = { sessionId, scope, window: initial };
+        if (run.baseline && !dcsSameHistory(run.baseline, initial)) return finish('invalidated');
+        checkpoint = { sessionId, scope, window: run.baseline ?? initial };
       }
       let before = checkpoint.window;
       let pendingCheck = false;
@@ -414,8 +419,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
             return finish('match', { match: result.match });
           }
           if (result?.status === 'error') return finish('error', { error: result.error });
-          if (result?.status !== 'empty' && result?.status !== 'checked') return finish('continue', { reason: 'unconfirmed' });
+          if (result?.status !== 'empty' && result?.status !== 'checked') {
+            return finish('continue', { reason: result?.reason ?? 'unconfirmed' });
+          }
           checkpoint.window = before = after;
+          result.onChecked?.();
           pendingCheck = false;
           continue;
         }
