@@ -353,7 +353,29 @@ function dcsKindsParam(kinds) {
   return unique.length > 0 ? unique.join(',') : '';
 }
 
+const ZEN_SEARCH_URL = '_dsh/zen-remote/client/conversation-search';
+
+async function dcsZenSearch(hostId, operation, input, signal) {
+  const response = await fetch(ZEN_SEARCH_URL, {
+    credentials: 'same-origin',
+    signal,
+    ...(operation ? {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId, operation, ...input }),
+    } : {}),
+  });
+  if (!operation && response.status === 404) return [];
+  const body = await response.json().catch(() => null);
+  if (!response.ok || body?.ok !== true) {
+    throw new DcsApiError(body?.error?.code ?? 'remote-search', '', response.status);
+  }
+  return operation ? body.value : body.hosts;
+}
+
 const dcsApi = {
+  hosts: (signal) => dcsZenSearch(null, null, null, signal),
+  remote: dcsZenSearch,
   /** Index readiness, progress and counts. */
   status: (signal) => dcsApiRequest('/status', { signal }),
   /** Search every indexed session; returns sessions aggregated with their hits. */
@@ -1000,12 +1022,16 @@ const DCS_STYLES = `
 .dcs-panel__scopeButton:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
 .dcs-panel__scopeButton[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dcs-panel__scopeCount { font-variant-numeric: tabular-nums; color: var(--dsw-alias-state-business-primary, #7a9bf0); }
-.dcs-panel__scopePopover { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: 236px; padding: 10px 12px; border-radius: 12px; background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); border: 0.5px solid var(--dsw-alias-border-l3); box-shadow: var(--dsw-elevation-panel); }
+.dcs-panel__scopePopover { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(288px, 100%); max-height: min(65vh, 420px); overflow-y: auto; padding: 10px 12px; border-radius: 12px; background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); border: 0.5px solid var(--dsw-alias-border-l3); box-shadow: var(--dsw-elevation-panel); }
 .dcs-panel__scopeRow { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); cursor: pointer; border-radius: 6px; }
 .dcs-panel__scopeRow:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .dcs-panel__scopeRow input { accent-color: var(--dsw-alias-state-business-primary, #7a9bf0); margin: 0; }
 .dcs-panel__scopeRow input:disabled + span { color: var(--dsw-alias-label-tertiary); }
 .dcs-panel__scopeHint { margin: 6px 2px 0; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 11px; line-height: 16px; }
+.dcs-panel__scopeGroup + .dcs-panel__scopeGroup { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l3); }
+.dcs-panel__scopeHeading { margin: 0 2px 4px; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dcs-panel__scopeNested { padding-inline-start: 16px; }
+.dcs-panel__scopeRow small { margin-inline-start: auto; color: var(--dsw-alias-label-tertiary); }
 .dcs-panel__empty { padding: 40px 8px; text-align: center; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 21px; }
 .dcs-panel__emptyTitle { font-size: 14px; color: var(--dsw-alias-label-secondary); margin: 0 0 6px; }
 .dcs-panel__empty p { margin: 0; }
@@ -1104,7 +1130,18 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     'panel.scope.assistant': '助手回复',
     'panel.scope.tool': '工具输出',
     'panel.scope.thinking': '思考过程',
-    'panel.scope.hint': '默认只搜用户提问与助手回复；工具与思考需在此勾选。',
+    'panel.scope.content': '搜索内容',
+    'panel.scope.hosts': '搜索 Host',
+    'panel.scope.local': '本机',
+    'panel.scope.allRemotes': '全部远端 Host',
+    'panel.scope.allHosts': '全部 Host',
+    'panel.scope.remoteCount': '{count} 台远端',
+    'panel.scope.localAndRemotes': '本机 + {count} 台远端',
+    'panel.scope.noHosts': '请选择至少一台 Host',
+    'panel.scope.offline': '离线',
+    'panel.scope.hostsFailed': '无法获取远端 Host 列表',
+    'panel.scope.searchFailed': '搜索未完成：{hosts}',
+    'panel.scope.searching': '正在搜索：{hosts}',
     'panel.scope.keepOne': '至少保留一个搜索范围',
     'panel.hit.thinking': '思考过程',
   });
@@ -1115,7 +1152,18 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     'panel.scope.assistant': 'Assistant replies',
     'panel.scope.tool': 'Tool output',
     'panel.scope.thinking': 'Thinking',
-    'panel.scope.hint': 'Defaults to user prompts and assistant replies; tick tools or thinking to include them.',
+    'panel.scope.content': 'Search content',
+    'panel.scope.hosts': 'Search Hosts',
+    'panel.scope.local': 'This Host',
+    'panel.scope.allRemotes': 'All remote Hosts',
+    'panel.scope.allHosts': 'All Hosts',
+    'panel.scope.remoteCount': '{count} remote',
+    'panel.scope.localAndRemotes': 'Local + {count} remote',
+    'panel.scope.noHosts': 'Select at least one Host',
+    'panel.scope.offline': 'Offline',
+    'panel.scope.hostsFailed': 'Could not load remote Hosts',
+    'panel.scope.searchFailed': 'Search incomplete: {hosts}',
+    'panel.scope.searching': 'Searching: {hosts}',
     'panel.scope.keepOne': 'Keep at least one search scope',
     'panel.hit.thinking': 'Thinking',
   });
@@ -1166,6 +1214,12 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     expanded: {},
     /** Entry kinds included in the query (`user`/`assistant`/`tool`/`thinking`). */
     kinds: DEFAULT_KINDS.slice(),
+    localSelected: true,
+    remoteSelection: [], // null selects all paired remote Hosts, including newly paired Hosts
+    hosts: [],
+    hostsFailed: false,
+    pendingHosts: [],
+    failedHosts: [],
     /** Last known index readiness, from `/status` or a successful search. */
     index: { known: false, ready: false, building: false, progress: null, error: null },
     /** True between a rebuild request and the rebuilt index becoming ready. */
@@ -1177,6 +1231,7 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
   /** Monotonic token invalidating stale search responses after abort/retype. */
   let requestSeq = 0;
   let searchAbort = null;
+  let hostsAbort = null;
   let debounceTimer = null;
   let statusTimer = null;
   let statusAbort = null;
@@ -1229,10 +1284,10 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     abortSearch();
     if (trimmed === '') {
       clearDebounce();
-      store.update((state) => ({ ...state, query, phase: 'idle', response: null, error: null }));
+      store.update((state) => ({ ...state, query, phase: 'idle', response: null, error: null, pendingHosts: [], failedHosts: [] }));
       return;
     }
-    store.update((state) => ({ ...state, query, phase: 'idle', error: null }));
+    store.update((state) => ({ ...state, query, phase: 'idle', error: null, pendingHosts: [], failedHosts: [] }));
     scheduleSearch();
   }
 
@@ -1252,40 +1307,70 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
       store.update((state) => ({ ...state, phase: 'idle', response: null, error: null }));
       return;
     }
+    const state = snapshot();
+    const sources = selectedRemoteHosts(state);
+    if (state.localSelected) sources.unshift({ id: null, name: DCS.t('panel.scope.local') });
+    if (sources.length === 0) {
+      store.update((current) => ({ ...current, phase: 'idle', response: null, error: null }));
+      return;
+    }
     const seq = ++requestSeq;
     const controller = new AbortController();
     searchAbort = controller;
-    store.update((state) => ({ ...state, phase: 'loading', error: null }));
-    DCS.api.search(
-      query,
-      { caseSensitive: false, wholeWord: false, limit: DCS.LIMIT, kinds: snapshot().kinds },
-      controller.signal,
-    ).then(
-      (payload) => {
-        if (!mounted || seq !== requestSeq) return;
-        searchAbort = null;
-        store.update((state) => ({
-          ...state,
-          phase: 'results',
-          response: payload,
-          error: null,
-          // A successful search proves the index is usable.
-          index: {
-            known: true,
-            ready: true,
-            building: false,
-            progress: null,
-            error: state.index.error,
-          },
-        }));
-      },
-      (error) => {
-        if (!mounted || seq !== requestSeq) return;
-        searchAbort = null;
-        if (error && error.name === 'AbortError') return;
+    const options = { caseSensitive: false, wholeWord: false, limit: DCS.LIMIT, kinds: state.kinds };
+    const pending = new Set(sources);
+    const completed = new Map();
+    const failed = new Map();
+    store.update((current) => ({ ...current, phase: 'loading', response: null, error: null,
+      expanded: {}, failedHosts: [], pendingHosts: sources.map((host) => host.name) }));
+
+    function publish(host, payload, error) {
+      if (!mounted || seq !== requestSeq) return;
+      pending.delete(host);
+      if (payload) completed.set(host, payload);
+      else failed.set(host, error);
+      if (!pending.size) searchAbort = null;
+      if (!pending.size && !completed.size && sources.length === 1 && sources[0].id === null) {
+        store.update((current) => ({ ...current, pendingHosts: [] }));
         handleSearchFailure(error);
-      },
-    );
+        return;
+      }
+      const results = [];
+      let truncated = false;
+      let localSucceeded = false;
+      for (const [source, value] of completed) {
+        truncated ||= value.truncated === true;
+        localSucceeded ||= source.id === null;
+        for (const session of value.results) {
+          results.push({ ...session, hostId: source.id, hostName: source.name });
+        }
+      }
+      const newest = (row) => (row.hits ?? []).reduce((latest, hit) => Math.max(latest, Number(hit.time) || 0), 0) || Number(row.updatedAt) || 0;
+      results.sort((a, b) => newest(b) - newest(a) || a.sessionId.localeCompare(b.sessionId));
+      truncated ||= results.length > DCS.LIMIT;
+      const visible = results.slice(0, DCS.LIMIT);
+      store.update((current) => ({
+        ...current,
+        phase: completed.size && (visible.length || !pending.size) ? 'results' : pending.size ? 'loading' : 'error',
+        response: completed.size ? { query: { text: query, ...options }, results: visible, totalSessions: visible.length, truncated } : null,
+        error: !completed.size && !pending.size ? { action: 'search', code: 'remote-search', message: '' } : null,
+        pendingHosts: [...pending].map((source) => source.name),
+        failedHosts: [...failed.keys()].map((source) => source.name),
+        index: localSucceeded ? { ...current.index, known: true, ready: true, building: false, progress: null } : current.index,
+      }));
+    }
+
+    for (const host of sources) {
+      const request = host.id === null
+        ? DCS.api.search(query, options, controller.signal)
+        : DCS.api.remote(host.id, 'search', { query, options }, controller.signal);
+      request.then(
+        (payload) => payload && Array.isArray(payload.results)
+          ? publish(host, payload)
+          : publish(host, null, new DcsApiError('bad-response', '', 502)),
+        (error) => publish(host, null, error),
+      );
+    }
   }
 
   /** Route a failed search into either the indexing state or the error state. */
@@ -1472,7 +1557,7 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
       startStatusPolling();
       return;
     }
-    if (state.index.known === true && state.index.ready !== true) {
+    if (state.localSelected && selectedRemoteHosts(state).length === 0 && state.index.known === true && state.index.ready !== true) {
       if (state.index.building === true) startStatusPolling();
       else rebuild();
       return;
@@ -1534,6 +1619,38 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     setKinds(KIND_ORDER.filter((entry) => entry === kind || current.includes(entry)));
   }
 
+  function selectedRemoteHosts(state) {
+    if (state.remoteSelection === null) return [...state.hosts];
+    return state.hosts.filter((host) => state.remoteSelection.includes(host.id));
+  }
+
+  function setHostScope(localSelected, remoteSelection) {
+    clearDebounce();
+    abortSearch();
+    store.update((state) => ({ ...state, localSelected, remoteSelection, expanded: {},
+      phase: 'idle', response: null, error: null, pendingHosts: [], failedHosts: [] }));
+    const query = snapshot().query.trim();
+    if (query !== '') runSearch(query);
+  }
+
+  function refreshHosts() {
+    hostsAbort?.abort();
+    const controller = new AbortController();
+    hostsAbort = controller;
+    DCS.api.hosts(controller.signal).then((hosts) => {
+      if (!mounted || controller.signal.aborted) return;
+      const previous = snapshot();
+      const next = Array.isArray(hosts) ? hosts.filter((host) => typeof host?.id === 'string' && typeof host.name === 'string') : [];
+      const remoteSelection = previous.remoteSelection?.filter((id) => next.some((host) => host.id === id)) ?? null;
+      store.update((state) => ({ ...state, hosts: next, hostsFailed: false, remoteSelection }));
+      const before = selectedRemoteHosts(previous).map((host) => host.id).join(',');
+      const after = selectedRemoteHosts(snapshot()).map((host) => host.id).join(',');
+      if (before !== after && previous.query.trim() !== '') runSearch(previous.query.trim());
+    }, () => {
+      if (mounted && !controller.signal.aborted) store.update((state) => ({ ...state, hostsFailed: true }));
+    });
+  }
+
   /** Hand a hit to the find-bar part; it owns opening/focusing/landing. */
   function jumpToHit(session, hit) {
     const handler = DCS.handlers && DCS.handlers.jumpToHit;
@@ -1546,6 +1663,8 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     const echo = response && response.query ? response.query : {};
     const payload = {
       sessionId: session.sessionId,
+      hostId: session.hostId,
+      kinds: state.kinds,
       seq: hit.seq,
       // `anchorSeq` / `surface` are newer Host fields: the find bar scrolls to
       // the surface message for log-only rows and refuses shadowed hits. Keep
@@ -1580,11 +1699,12 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
   function attach() {
     if (mounted) return;
     mounted = true;
+    refreshHosts();
     const state = snapshot();
     const index = state.index;
     if (state.rebuilding === true || index.known !== true || index.ready !== true || index.building === true) {
       startStatusPolling();
-      return;
+      if (selectedRemoteHosts(state).length === 0) return;
     }
     if (state.query.trim() !== '' && (state.phase === 'loading' || state.phase === 'idle')) {
       runSearch(state.query.trim());
@@ -1595,6 +1715,8 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
   function detach() {
     if (!mounted) return;
     mounted = false;
+    hostsAbort?.abort();
+    hostsAbort = null;
     clearDebounce();
     abortSearch();
     stopStatusPolling();
@@ -1644,13 +1766,14 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
    */
   function resolveView(state) {
     const index = state.index;
-    if (index.known === true) {
+    if (state.localSelected && selectedRemoteHosts(state).length === 0 && index.known === true) {
       if (index.building === true) return { kind: 'indexing' };
       if (index.ready !== true) {
         if (index.error) return { kind: 'error', error: index.error };
         return { kind: 'indexing' };
       }
     }
+    if (!state.localSelected && selectedRemoteHosts(state).length === 0) return { kind: 'noHosts' };
     if (state.query.trim() === '') return { kind: 'empty' };
     if (state.phase === 'error') return { kind: 'error', error: state.error };
     if (state.phase === 'results' && state.response) {
@@ -1848,6 +1971,7 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
       const first = hits[0];
       const title = typeof session.title === 'string' && session.title !== '' ? session.title : t('find.untitled');
       const meta = [];
+      if (session.hostName) meta.push(session.hostName);
       const timeText = formatTimestamp(session.updatedAt);
       if (timeText !== '') meta.push(timeText);
       meta.push(t('panel.hits', { count: hitCount }));
@@ -1960,6 +2084,8 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
           );
         case 'error':
           return renderErrorBlock(view.error);
+        case 'noHosts':
+          return renderEmptyBlock(t('panel.scope.noHosts'));
         case 'noResults':
           return renderEmptyBlock(t('panel.noResults'), t('panel.noResultsHint'));
         case 'results':
@@ -2017,6 +2143,35 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
       );
     });
 
+    const remotes = selectedRemoteHosts(state);
+    const allRemote = state.hosts.length > 0 && remotes.length === state.hosts.length;
+    const scopeHosts = allRemote
+      ? t(state.localSelected ? 'panel.scope.allHosts' : 'panel.scope.allRemotes')
+      : remotes.length ? t(state.localSelected ? 'panel.scope.localAndRemotes' : 'panel.scope.remoteCount', { count: remotes.length })
+        : t(state.localSelected ? 'panel.scope.local' : 'panel.scope.noHosts');
+    function hostCheckbox(key, text, checked, onChange, { mixed = false, status } = {}) {
+      return React.createElement('label', { key, className: 'dcs-panel__scopeRow' },
+        React.createElement('input', { type: 'checkbox', checked, onChange,
+          ref: (input) => { if (input) input.indeterminate = mixed; } }),
+        React.createElement('span', null, text),
+        status ? React.createElement('small', null, status) : null,
+      );
+    }
+    const hostRows = [hostCheckbox('local', t('panel.scope.local'), state.localSelected,
+      () => setHostScope(!state.localSelected, state.remoteSelection))];
+    if (state.hosts.length > 0) {
+      hostRows.push(hostCheckbox('all', t('panel.scope.allRemotes'), allRemote,
+        () => setHostScope(state.localSelected, allRemote ? [] : null), { mixed: !allRemote && remotes.length > 0 }));
+      hostRows.push(React.createElement('div', { key: 'remotes', className: 'dcs-panel__scopeNested' }, state.hosts.map((host) => {
+        const checked = remotes.some((row) => row.id === host.id);
+        return hostCheckbox(host.id, host.name, checked, () => {
+          const ids = remotes.map((row) => row.id);
+          setHostScope(state.localSelected, checked ? ids.filter((id) => id !== host.id) : [...ids, host.id]);
+        }, { status: host.online === false ? t('panel.scope.offline') : undefined });
+      })));
+    }
+    if (state.hostsFailed) hostRows.push(React.createElement('p', { key: 'hosts-error', className: 'dcs-panel__scopeHint' }, t('panel.scope.hostsFailed')));
+
     const field = React.createElement(
       'div',
       { className: 'dcs-panel__scopeWrap', ref: scopeRef },
@@ -2053,24 +2208,31 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
             className: 'dcs-panel__scopeButton',
             'aria-expanded': scopeOpen ? 'true' : 'false',
             'aria-haspopup': 'dialog',
-            title: t('panel.scope.summary', { summary: scopeSummary }),
-            onClick: () => setScopeOpen((open) => !open),
+            title: t('panel.scope.summary', { summary: scopeSummary + ' · ' + scopeHosts }),
+            onClick: () => { if (!scopeOpen) refreshHosts(); setScopeOpen(!scopeOpen); },
           },
           t('panel.scope.label'),
           React.createElement('span', { className: 'dcs-panel__scopeCount' }, String(state.kinds.length)),
+          React.createElement('span', null, '· ' + scopeHosts),
         ),
       ),
       scopeOpen
         ? React.createElement(
             'div',
             { className: 'dcs-panel__scopePopover', role: 'dialog', 'aria-label': t('panel.scope.label') },
-            scopeRows,
-            React.createElement('p', { className: 'dcs-panel__scopeHint' }, t('panel.scope.hint')),
+            React.createElement('div', { className: 'dcs-panel__scopeGroup' },
+              React.createElement('p', { className: 'dcs-panel__scopeHeading' }, t('panel.scope.content')), scopeRows),
+            React.createElement('div', { className: 'dcs-panel__scopeGroup' },
+              React.createElement('p', { className: 'dcs-panel__scopeHeading' }, t('panel.scope.hosts')), hostRows),
           )
         : null,
     );
 
     const strips = [];
+    for (const [key, hosts] of [['searchFailed', state.failedHosts], ['searching', state.pendingHosts]]) {
+      if (hosts.length && state.query.trim() !== '') strips.push(React.createElement('p', { key, role: 'status', className: 'dcs-panel__status' },
+        t('panel.scope.' + key, { hosts: hosts.join(', ') })));
+    }
     if (state.rebuilding === true && index.building !== true) {
       strips.push(
         React.createElement(
@@ -2186,6 +2348,7 @@ DCS.startSearchPanel = function startSearchPanel(ctx) {
     toggleExpanded,
     setKinds,
     toggleKind,
+    setHostScope,
     jumpToHit,
     getSnapshot: snapshot,
   };
@@ -5087,18 +5250,17 @@ DCS.startFindBar = function startFindBar(ctx) {
     const options = {
       caseSensitive: hit.caseSensitive === true,
       wholeWord: hit.wholeWord === true,
+      kinds: hit.kinds,
     };
-    const cacheKey = [hit.sessionId, query, options.caseSensitive ? '1' : '0', options.wholeWord ? '1' : '0'].join('\u0000');
+    const cacheKey = [hit.sessionId, query, options.caseSensitive ? '1' : '0', options.wholeWord ? '1' : '0', options.kinds?.join(',') ?? ''].join('\u0000');
     const richEnough = context.length > 0 || fallback.length > 0;
     let hits = richEnough ? [] : needleCache.get(cacheKey) || null;
     if (hits === null) {
       try {
-        const payload = await DCS.api.sessionHits(
-          hit.sessionId,
-          query,
-          options,
-          token.controller ? token.controller.signal : undefined,
-        );
+        const signal = token.controller?.signal;
+        const payload = hit.hostId
+          ? await DCS.api.remote(hit.hostId, 'sessionHits', { sessionId: hit.sessionId, query, options }, signal)
+          : await DCS.api.sessionHits(hit.sessionId, query, options, signal);
         hits = Array.isArray(payload.hits) ? payload.hits : [];
         if (needleCache.size >= FIND_NEEDLE_CACHE_LIMIT) {
           const firstKey = needleCache.keys().next();
@@ -5126,11 +5288,10 @@ DCS.startFindBar = function startFindBar(ctx) {
       const seq = numberOrNull(hit.seq);
       if (seq !== null) {
         try {
-          const message = await DCS.api.message(
-            hit.sessionId,
-            seq,
-            token.controller ? token.controller.signal : undefined,
-          );
+          const signal = token.controller?.signal;
+          const message = hit.hostId
+            ? await DCS.api.remote(hit.hostId, 'message', { sessionId: hit.sessionId, seq }, signal)
+            : await DCS.api.message(hit.sessionId, seq, signal);
           if (message && message.found === true && typeof message.text === 'string') {
             const firstLine = message.text.split('\n').find((line) => line.trim() !== '') || message.text;
             pushFallback(firstLine);

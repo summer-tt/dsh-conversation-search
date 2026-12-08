@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { createConversationSearch } from '../lib/host/host-api.js';
 import { createRoutes, registerRoutes } from '../lib/host/routes.js';
 import { createSearchWorker } from '../lib/host/worker-client.js';
 import { MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, WorkerResult } from '../lib/host/worker-protocol.js';
@@ -17,10 +18,9 @@ function makeHome(t) {
   return home;
 }
 
-function writeLog(home, id, text) {
+function writeLog(home, id, text, now = Date.now()) {
   const dir = path.join(home, 'sessions', '--worker-fixtures--', id);
   fs.mkdirSync(dir, { recursive: true });
-  const now = Date.now();
   const rows = [
     { type: 'session', version: 4, id, cwd: '/worker-fixtures', createdAt: now },
     { type: 'turn/start', seq: 0, time: now, data: { turn: 1 } },
@@ -150,6 +150,42 @@ test('forked search serves all routes, acknowledges rebuild and retains the old 
   await worker.stop();
   assert.equal(children[0].exitCode, 0);
   assert.equal(unpack(await worker.status()).ready, false);
+});
+
+test('Host search authorizes exact session IDs before ranking and truncation', { timeout: 10_000 }, async (t) => {
+  const { home, worker } = createHarness(t);
+  const allowed = 'session-shared';
+  const denied = 'session-shared-private';
+  writeLog(home, allowed, 'needle shared', 100);
+  writeLog(home, denied, 'needle private', 200);
+  worker.start();
+  await waitForIndex(worker);
+
+  const api = createConversationSearch(worker);
+  const checked = new Set();
+  const result = await api.search('needle', { limit: 1, allowedSessionIds: [denied] }, async (id) => {
+    checked.add(id);
+    return id === allowed;
+  });
+  assert.deepEqual(checked, new Set([allowed, denied]));
+  assert.equal(result.totalSessions, 1);
+  assert.equal(result.truncated, false);
+  assert.deepEqual(result.results.map(({ sessionId }) => sessionId), [allowed]);
+  assert.equal(result.results[0].hits[0].snippet, 'needle shared');
+
+  const empty = await api.search('needle', { allowedSessionIds: [denied] }, () => false);
+  assert.equal(empty.totalSessions, 0);
+  assert.equal(empty.truncated, false);
+  assert.deepEqual(empty.results, []);
+  await assert.rejects(api.search('needle', { allowedSessionIds: [denied] }), { code: 'forbidden' });
+  await assert.rejects(api.search('needle', {}, () => { throw new Error('authority failed'); }), /authority failed/);
+  await assert.rejects(api.search(' ', {}, () => false), { code: 'empty-query' });
+
+  const get = await serveRoutes(t, worker);
+  const local = await get(`search?q=needle&limit=1&allowedSessionIds=${allowed}`);
+  assert.equal(local.body.ok, true);
+  assert.equal(local.body.truncated, true);
+  assert.deepEqual(local.body.results.map(({ sessionId }) => sessionId), [denied]);
 });
 
 test('unexpected exit rejects pending calls, restarts the child and permits clean reactivation', { timeout: 10_000 }, async (t) => {

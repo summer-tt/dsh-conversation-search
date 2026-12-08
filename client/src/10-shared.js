@@ -345,7 +345,29 @@ function dcsKindsParam(kinds) {
   return unique.length > 0 ? unique.join(',') : '';
 }
 
+const ZEN_SEARCH_URL = '_dsh/zen-remote/client/conversation-search';
+
+async function dcsZenSearch(hostId, operation, input, signal) {
+  const response = await fetch(ZEN_SEARCH_URL, {
+    credentials: 'same-origin',
+    signal,
+    ...(operation ? {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hostId, operation, ...input }),
+    } : {}),
+  });
+  if (!operation && response.status === 404) return [];
+  const body = await response.json().catch(() => null);
+  if (!response.ok || body?.ok !== true) {
+    throw new DcsApiError(body?.error?.code ?? 'remote-search', '', response.status);
+  }
+  return operation ? body.value : body.hosts;
+}
+
 const dcsApi = {
+  hosts: (signal) => dcsZenSearch(null, null, null, signal),
+  remote: dcsZenSearch,
   /** Index readiness, progress and counts. */
   status: (signal) => dcsApiRequest('/status', { signal }),
   /** Search every indexed session; returns sessions aggregated with their hits. */
@@ -992,12 +1014,16 @@ const DCS_STYLES = `
 .dcs-panel__scopeButton:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary); }
 .dcs-panel__scopeButton[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dcs-panel__scopeCount { font-variant-numeric: tabular-nums; color: var(--dsw-alias-state-business-primary, #7a9bf0); }
-.dcs-panel__scopePopover { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: 236px; padding: 10px 12px; border-radius: 12px; background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); border: 0.5px solid var(--dsw-alias-border-l3); box-shadow: var(--dsw-elevation-panel); }
+.dcs-panel__scopePopover { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(288px, 100%); max-height: min(65vh, 420px); overflow-y: auto; padding: 10px 12px; border-radius: 12px; background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); border: 0.5px solid var(--dsw-alias-border-l3); box-shadow: var(--dsw-elevation-panel); }
 .dcs-panel__scopeRow { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); cursor: pointer; border-radius: 6px; }
 .dcs-panel__scopeRow:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .dcs-panel__scopeRow input { accent-color: var(--dsw-alias-state-business-primary, #7a9bf0); margin: 0; }
 .dcs-panel__scopeRow input:disabled + span { color: var(--dsw-alias-label-tertiary); }
 .dcs-panel__scopeHint { margin: 6px 2px 0; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size: 11px; line-height: 16px; }
+.dcs-panel__scopeGroup + .dcs-panel__scopeGroup { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l3); }
+.dcs-panel__scopeHeading { margin: 0 2px 4px; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dcs-panel__scopeNested { padding-inline-start: 16px; }
+.dcs-panel__scopeRow small { margin-inline-start: auto; color: var(--dsw-alias-label-tertiary); }
 .dcs-panel__empty { padding: 40px 8px; text-align: center; color: var(--dsw-alias-label-tertiary); font-size: 13px; line-height: 21px; }
 .dcs-panel__emptyTitle { font-size: 14px; color: var(--dsw-alias-label-secondary); margin: 0 0 6px; }
 .dcs-panel__empty p { margin: 0; }

@@ -499,6 +499,16 @@ describe('index build, incremental update and persistence', () => {
     assert.equal(getEntry(index, 'nope', 0), null);
   });
 
+  test('searchIndex skips unauthorized session entries before text matching', () => {
+    const { index } = buildIndex({ root });
+    index.sessions['session-a'].entries = [{ get text() { throw new Error('private text was read'); } }];
+    const scoped = searchIndex(index, '桶装水', { allowedSessionIds: new Set(['session-b']) });
+    assert.equal(scoped.totalSessions, 1);
+    assert.equal(scoped.totalHits, 1);
+    assert.equal(scoped.sessions[0].sessionId, 'session-b');
+    assert.equal(searchIndex(index, '桶装水', { allowedSessionIds: new Set() }).totalHits, 0);
+  });
+
   test('search respects case-sensitive and whole-word switches', () => {
     writeSession(root, PROJECT, 'session-c', [userEvent(0, 'Run Uninstall Now')]);
     const { index } = buildIndex({ root });

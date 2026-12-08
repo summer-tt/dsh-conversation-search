@@ -1100,6 +1100,7 @@ describe('plugin entry', () => {
     /** @type {Array<() => unknown>} */
     const disposers = [];
     const activeRoutes = new Set();
+    const services = new Map();
     /** @type {{fn: Function, ms: number}[]} */
     const intervals = [];
     const ctx = {
@@ -1112,9 +1113,17 @@ describe('plugin entry', () => {
         },
       },
       effect(callback) {
-        const disposer = callback();
-        disposers.push(disposer);
-        return disposer;
+        const dispose = callback();
+        disposers.push(async () => {
+          await dispose();
+          services.clear();
+        });
+      },
+      provide(name, service) {
+        services.set(name, service);
+      },
+      get(name) {
+        return services.get(name);
       },
       interval(fn, ms) {
         intervals.push({ fn, ms });
@@ -1154,8 +1163,23 @@ describe('plugin entry', () => {
     const searchBody = (await callRoute(searchRoute, { url: '/api/dsh-conversation-search/search?q=APPLYMARK' })).json();
     assert.equal(searchBody.results.length, 1);
 
+    const id = 'session-apply-0031';
+    const api = ctx.get('conversationSearch');
+    assert.deepEqual(Object.keys(api).sort(), ['message', 'search', 'sessionHits']);
+    const direct = await api.search('APPLYMARK', {}, (sessionId) => sessionId === id);
+    assert.equal(Object.hasOwn(direct, 'ok'), false);
+    assert.deepEqual(direct.results, searchBody.results);
+    const hits = await api.sessionHits(id, 'APPLYMARK');
+    assert.equal(hits.sessionId, id);
+    assert.equal(hits.hitCount, 1);
+    const message = await api.message(id, 1);
+    assert.equal(message.found, true);
+    assert.equal(message.text, '插件入口测试 APPLYMARK');
+    await assert.rejects(api.message('missing', 1), { code: 'unknown-session' });
+
     // Dispose in reverse registration order, like a plugin reload.
     for (const dispose of disposers.reverse()) await dispose();
+    assert.equal(ctx.get('conversationSearch'), undefined);
     assert.equal(activeRoutes.size, 0, 'reload removed all search routes');
     const after = (await callRoute(statusRoute, { url: '/api/dsh-conversation-search/status' })).json();
     assert.equal(after.ready, false, 'dispose stopped the service');

@@ -2411,18 +2411,17 @@ DCS.startFindBar = function startFindBar(ctx) {
     const options = {
       caseSensitive: hit.caseSensitive === true,
       wholeWord: hit.wholeWord === true,
+      kinds: hit.kinds,
     };
-    const cacheKey = [hit.sessionId, query, options.caseSensitive ? '1' : '0', options.wholeWord ? '1' : '0'].join('\u0000');
+    const cacheKey = [hit.sessionId, query, options.caseSensitive ? '1' : '0', options.wholeWord ? '1' : '0', options.kinds?.join(',') ?? ''].join('\u0000');
     const richEnough = context.length > 0 || fallback.length > 0;
     let hits = richEnough ? [] : needleCache.get(cacheKey) || null;
     if (hits === null) {
       try {
-        const payload = await DCS.api.sessionHits(
-          hit.sessionId,
-          query,
-          options,
-          token.controller ? token.controller.signal : undefined,
-        );
+        const signal = token.controller?.signal;
+        const payload = hit.hostId
+          ? await DCS.api.remote(hit.hostId, 'sessionHits', { sessionId: hit.sessionId, query, options }, signal)
+          : await DCS.api.sessionHits(hit.sessionId, query, options, signal);
         hits = Array.isArray(payload.hits) ? payload.hits : [];
         if (needleCache.size >= FIND_NEEDLE_CACHE_LIMIT) {
           const firstKey = needleCache.keys().next();
@@ -2450,11 +2449,10 @@ DCS.startFindBar = function startFindBar(ctx) {
       const seq = numberOrNull(hit.seq);
       if (seq !== null) {
         try {
-          const message = await DCS.api.message(
-            hit.sessionId,
-            seq,
-            token.controller ? token.controller.signal : undefined,
-          );
+          const signal = token.controller?.signal;
+          const message = hit.hostId
+            ? await DCS.api.remote(hit.hostId, 'message', { sessionId: hit.sessionId, seq }, signal)
+            : await DCS.api.message(hit.sessionId, seq, signal);
           if (message && message.found === true && typeof message.text === 'string') {
             const firstLine = message.text.split('\n').find((line) => line.trim() !== '') || message.text;
             pushFallback(firstLine);

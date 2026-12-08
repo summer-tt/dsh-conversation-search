@@ -474,6 +474,59 @@ test('apply mounts the sidebar row, the main page and the frame overlay', () => 
   }
 })
 
+test('panel searches selected Hosts, keeps partial results and jumps by virtual session ID', async () => {
+  const { definition, sandbox } = loadBundle()
+  const { apply, DCS } = definition.factory(makeRequire())
+  const fake = createFakeContext()
+  apply(fake.ctx)
+  const requests = []
+  const hosts = [{ id: 'aabbccdd', name: 'cdev-a', online: true }, { id: '11223344', name: 'cdev-x', online: false }]
+  let resolveSlow
+  sandbox.fetch = async (url, init) => {
+    if (url.endsWith('/status')) return Response.json({ ok: true, ready: true })
+    if (url.endsWith('/search?q=needle&caseSensitive=false&wholeWord=false&limit=20&kinds=user%2Cassistant')) {
+      requests.push('local')
+      return Response.json({ ok: true, results: [] })
+    }
+    assert.equal(url, '_dsh/zen-remote/client/conversation-search')
+    if (!init.method) return Response.json({ ok: true, hosts })
+    const body = JSON.parse(init.body)
+    requests.push(body.hostId)
+    assert.equal(body.operation, 'search')
+    assert.equal(body.query, 'needle')
+    assert.deepEqual(body.options.kinds, ['user', 'assistant'])
+    if (body.hostId === '11223344') return new Promise(resolve => { resolveSlow = resolve })
+    return Response.json({ ok: true, value: { results: [{ sessionId: 'zr~aabbccdd~same-id', hits: [{ seq: 32, time: 1 }] }] } })
+  }
+  const panel = DCS.panelApi
+  try {
+    panel.attach()
+    await waitForFind(() => panel.getSnapshot().hosts.length === 2)
+    assert.equal(panel.getSnapshot().localSelected, true)
+    panel.setHostScope(false, ['aabbccdd'])
+    panel.setQuery('needle')
+    panel.searchNow()
+    await waitForFind(() => panel.getSnapshot().phase === 'results')
+    assert.deepEqual(requests, ['aabbccdd'])
+    panel.setHostScope(false, null)
+    await waitForFind(() => panel.getSnapshot().phase === 'results' && !!resolveSlow)
+    assert.deepEqual(requests, ['aabbccdd', 'aabbccdd', '11223344'])
+    assert.equal(panel.getSnapshot().response.results[0].hostName, 'cdev-a')
+    assert.equal(panel.getSnapshot().pendingHosts[0], 'cdev-x')
+    resolveSlow(Response.json({ ok: false, error: { code: 'remote-offline' } }, { status: 503 }))
+    await waitForFind(() => panel.getSnapshot().failedHosts.length === 1)
+    let jump
+    DCS.handlers.jumpToHit = (payload) => { jump = payload }
+    const result = panel.getSnapshot().response.results[0]
+    panel.jumpToHit(result, result.hits[0])
+    assert.equal(jump.hostId, 'aabbccdd')
+    assert.equal(jump.sessionId, 'zr~aabbccdd~same-id')
+    assert.equal(jump.seq, 32)
+  } finally {
+    panel.detach()
+  }
+})
+
 test('apply publishes the cross-part handlers the panel and jump engine share', () => {
   const { definition } = loadBundle()
   const exports = definition.factory(makeRequire())
