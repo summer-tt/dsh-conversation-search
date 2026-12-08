@@ -754,6 +754,30 @@ describe('contract cache layout (manifest + per-session shards)', () => {
     assert.equal(entry.anchorSeq, 1);
   });
 
+  test('keeps subagent metadata and per-entry anchors through a shard round trip', () => {
+    const { index } = buildIndex({ root });
+    const session = index.sessions['session-a'];
+    session.meta.parentSession = 'parent-session';
+    session.meta.origin = 'subagent';
+    const assistant = session.entries.find((entry) => entry.kind === 'assistant');
+    const thinking = session.entries.find((entry) => entry.kind === 'thinking');
+    assert.equal(assistant.seq, thinking.seq);
+    thinking.surface = 'shadowed';
+    thinking.anchorSeq = null;
+    const isolatedCache = fs.mkdtempSync(path.join(TEST_DIR, 'metadata-'));
+    writeIndexCache(isolatedCache, index);
+
+    const loaded = readIndexCache(isolatedCache).index;
+    const restored = loaded.sessions['session-a'];
+    assert.equal(restored.meta.parentSession, 'parent-session');
+    assert.equal(restored.meta.origin, 'subagent');
+    assert.equal(restored.entries.find((entry) => entry.kind === 'assistant').surface, 'current');
+    assert.equal(restored.entries.find((entry) => entry.kind === 'thinking').surface, 'shadowed');
+    assert.equal(restored.entries.find((entry) => entry.kind === 'thinking').anchorSeq, null);
+    assert.equal(searchIndex(loaded, '第一个会话的正文').totalHits, 0);
+    assert.equal(searchIndex(loaded, '第一个会话的正文', { includeSubagents: true }).totalHits, 1);
+  });
+
   test('writeIndexCache reuses unchanged shards and removes orphans', () => {
     const { index } = buildIndex({ root });
     const again = writeIndexCache(cacheDir, index);

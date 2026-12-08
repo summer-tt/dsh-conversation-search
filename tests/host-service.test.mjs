@@ -26,6 +26,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, describe, it } from 'node:test';
 
+import { writeIndexFile } from '../lib/search-core.js';
 import { createSearchService } from '../lib/host/service.js';
 import { createRoutes } from '../lib/host/routes.js';
 import { isLoopbackAddress, isLoopbackRequest } from '../lib/host/access.js';
@@ -203,8 +204,12 @@ function fakeResponse() {
       this.statusCode = status;
       this.headers = headers;
     },
+    write(body) {
+      this.payload = (this.payload ?? '') + String(body);
+      return true;
+    },
     end(body) {
-      this.payload = body;
+      if (body !== undefined) this.write(body);
     },
     json() {
       return JSON.parse(this.payload);
@@ -285,7 +290,7 @@ describe('index lifecycle', () => {
     assert.ok(status.updatedAt > 0);
     assert.equal(status.cacheDir, path.join(harness.dshHome, 'cache', 'dsh-conversation-search'));
     assert.equal(status.error, null);
-    assert.ok(fs.existsSync(service.paths.indexPath), 'index cache was written');
+    assert.ok(fs.existsSync(path.join(service.paths.cacheDir, 'manifest.json')), 'index manifest was written');
     assert.ok(
       progressSeen.some((progress) => progress.total === 2),
       `progress reached total=2 (saw ${JSON.stringify(progressSeen)})`,
@@ -357,6 +362,57 @@ describe('index lifecycle', () => {
     assert.equal(result.totalSessions, 1);
   });
 
+  it('migrates a legacy cache and rewrites only the changed session shard', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const first = harness.service();
+    await first.start();
+    const { cacheDir, indexPath } = first.paths;
+    writeIndexFile(indexPath, first.index);
+    await first.stop();
+    fs.rmSync(path.join(cacheDir, 'manifest.json'));
+
+    const service = harness.service();
+    await service.start();
+    assert.equal(service.lastScan.kind, 'warm');
+    assert.equal(service.lastScan.parsed, 0);
+    assert.ok(fs.existsSync(indexPath), 'the legacy snapshot remains available for rollback');
+    const [changed] = Object.values(service.index.sessions);
+    const shardDir = path.join(cacheDir, 'sessions');
+    const changedShard = `${changed.meta.sessionId}.json`;
+    const untouchedShard = fs.readdirSync(shardDir).find((name) => name !== changedShard);
+    const unchangedBefore = fs.statSync(path.join(shardDir, untouchedShard)).ino;
+    const changedBefore = fs.statSync(path.join(shardDir, changedShard)).ino;
+    appendSessionEvents(changed.file, [userMessage(90, 'SHARD-REFRESH-MARKER')]);
+    await service.refresh();
+    assert.equal(service.lastScan.parsed, 1);
+    assert.equal(fs.statSync(path.join(shardDir, untouchedShard)).ino, unchangedBefore);
+    assert.notEqual(fs.statSync(path.join(shardDir, changedShard)).ino, changedBefore);
+    assert.equal((await service.search('SHARD-REFRESH-MARKER')).totalSessions, 1);
+  });
+
+  it('repairs a shard left ahead of its manifest by an interrupted write', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const first = harness.service();
+    await first.start();
+    const [session] = Object.values(first.index.sessions);
+    const shard = path.join(first.paths.cacheDir, 'sessions', `${session.meta.sessionId}.json`);
+    const document = JSON.parse(fs.readFileSync(shard, 'utf8'));
+    document.revision = 'uncommitted-shard-revision';
+    fs.writeFileSync(shard, JSON.stringify(document));
+    await first.stop();
+
+    const second = harness.service();
+    await second.start();
+    assert.equal(second.lastScan.parsed, 1);
+    assert.equal(second.lastScan.reused, 1);
+    assert.equal(second.status().sessions, 2);
+    assert.notEqual(JSON.parse(fs.readFileSync(shard, 'utf8')).revision, document.revision);
+  });
+
   it('rebuilds a corrupt cache instead of serving an empty index', async (t) => {
     const harness = createHarness();
     t.after(() => harness.cleanup());
@@ -365,7 +421,7 @@ describe('index lifecycle', () => {
     const first = harness.service();
     await first.start();
     await first.stop();
-    fs.writeFileSync(first.paths.indexPath, '{"not":"an index"');
+    fs.writeFileSync(path.join(first.paths.cacheDir, 'manifest.json'), '{"not":"an index"');
 
     const second = harness.service();
     await second.start();
@@ -383,19 +439,16 @@ describe('index lifecycle', () => {
     const first = harness.service();
     await first.start();
     await first.stop();
-    const currentPath = first.paths.indexPath;
-    const oldPath = path.join(path.dirname(currentPath), 'index.v2.json');
-    // Model a cache from the previous index generation: version stamp 2, filename v2.
-    const oldDocument = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
-    oldDocument.version = 2;
-    fs.writeFileSync(oldPath, JSON.stringify(oldDocument));
-    fs.rmSync(currentPath);
+    const manifest = path.join(first.paths.cacheDir, 'manifest.json');
+    const oldPath = path.join(first.paths.cacheDir, 'index.v2.json');
+    fs.writeFileSync(oldPath, JSON.stringify({ version: 2, sessions: {} }));
+    fs.rmSync(manifest);
 
     const second = harness.service();
     await second.start();
-    assert.equal(second.lastScan.kind, 'cold', 'an older index version must be rebuilt, not trusted');
+    assert.equal(second.lastScan.kind, 'cold', 'an older index version must be rebuilt');
     assert.equal(fs.existsSync(oldPath), false, 'the stale cache file is pruned on startup');
-    assert.ok(fs.existsSync(currentPath), 'the new cache file was written');
+    assert.ok(fs.existsSync(manifest), 'the manifest was written');
     assert.equal(second.status().sessions, 2);
   });
   it('falls back to the directory name when the header carries no id', async (t) => {
@@ -1046,6 +1099,7 @@ describe('plugin entry', () => {
     const routes = [];
     /** @type {Array<() => unknown>} */
     const disposers = [];
+    const activeRoutes = new Set();
     /** @type {{fn: Function, ms: number}[]} */
     const intervals = [];
     const ctx = {
@@ -1053,7 +1107,8 @@ describe('plugin entry', () => {
       webServer: {
         register(route) {
           routes.push(route);
-          return () => undefined;
+          activeRoutes.add(route.path);
+          return () => activeRoutes.delete(route.path);
         },
       },
       effect(callback) {
@@ -1080,11 +1135,7 @@ describe('plugin entry', () => {
       );
     }
     assert.ok(routes.length >= 5, `apply() registered ${routes.length} routes`);
-    // Every long-lived resource (routes, service, refresh timer) is owned by a
-    // ctx.effect disposer; the timer deliberately uses a plain setInterval inside
-    // that effect instead of ctx.interval, because the timer service is optional
-    // and requires an explicit `inject`.
-    assert.ok(disposers.length >= 3, `apply() registered ${disposers.length} effect disposers`);
+    assert.equal(disposers.length, 1, 'the plugin owns its routes and worker in one effect');
     assert.equal(intervals.length, 0, 'apply() must not touch the optional timer service');
 
     const statusRoute = routeAt(routes, '/api/dsh-conversation-search/status');
@@ -1094,7 +1145,7 @@ describe('plugin entry', () => {
     for (;;) {
       statusBody = (await callRoute(statusRoute, { url: '/api/dsh-conversation-search/status' })).json();
       if (statusBody.ready || Date.now() > deadline) break;
-      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(statusBody.ready, true, 'index became ready in the background');
     assert.equal(statusBody.sessions, 1);
@@ -1105,7 +1156,7 @@ describe('plugin entry', () => {
 
     // Dispose in reverse registration order, like a plugin reload.
     for (const dispose of disposers.reverse()) await dispose();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(activeRoutes.size, 0, 'reload removed all search routes');
     const after = (await callRoute(statusRoute, { url: '/api/dsh-conversation-search/status' })).json();
     assert.equal(after.ready, false, 'dispose stopped the service');
     assert.equal(after.sessions, 0);

@@ -163,12 +163,9 @@ query：`sessionId`、`seq`。校验某条命中是否仍存在于索引/会话�
 - **subagent 子会话**：header 带 `parentSession`（父会话 id）或 `origin:'subagent'`，目录名是裸 uuid。它们**仍完整入索引**（体积/条目不变，`status.sessions` 也计入），但默认不参与 `/search`：这些会话无法用 `uiWorkspace.openSession(id)` 打开为主视图，命中后跳转会显示旧会话/定位失败。过滤发生在搜索层（`searchIndex({includeSubagents:false})` 默认），不影响 `/session`、`/message` 按 id 取数据。
 - 搜索：对规范化文本做**子串扫描**（requirements §7），不建倒排索引、不依赖 sqlite。大小写不敏感 = 两侧 `toLocaleLowerCase()`；全词 = 命中两侧不是 `[\p{L}\p{N}_]`（或字符串边界）。查询可用 `kinds` 收窄条目类型（默认 `user,assistant`）；过滤先于命中计数/排序/截断；`includeSubagents` 默认关闭（见上）。
 - 命中位置 `matchStart/matchLength` 是相对 `snippet` 的坐标（snippet 两侧各 60 字符，超出加 `…`）。
-- 内存索引：全部条目的规范化文本驻留内存（当前语料 ~60M 字符，可接受）；缓存目录 `$DSH_HOME/cache/dsh-conversation-search/`：
-  - 单文件 `index.v<INDEX_VERSION>.json`（当前 `INDEX_VERSION = 3`；原子写：同目录 `wx` 临时文件 → write → fsync → rename，0600）：`{ version, builtAt, sessions:{ [sessionId]: { file, size, mtimeMs, meta:{sessionId,title,cwd,createdAt,updatedAt,…}, entries:[{sessionId,seq,turn,kind,time,text,surface,anchorSeq,…}], chars, issues } } }`。
-  - 增量：按每会话 `mtimeMs + size` 判定，未变化复用缓存记录，变化才解码；已删除会话剔除。
-  - 损坏 / 版本或形状不符 → 视为缓存未命中并全量重建；启动时清理插件目录下旧版本的 `index.v*.json`（只动插件自有目录）。
-  - 索引绝不写入 `sessions/`，也不依赖官方 `session-query-sqlite`。
-- 后台刷新：Host 侧定时（默认 15s，可用 Config 调整）扫描 sessions 根目录，发现变化后增量更新；`/search` 时若距上次扫描超过 5s 也先触发一次扫描（避免"刚发的消息搜不到"）。
+- 搜索子进程持有内存索引并执行查询，Web Host 通过 IPC 转发参数和结果。
+- 索引缓存位于 `$DSH_HOME/cache/dsh-conversation-search/`。`manifest.json` 记录索引版本和会话文件元数据，`sessions/<id>.json` 存放每个会话的索引条目。按 `mtimeMs` 和 `size` 判断会话日志是否变化，只重新解析并写入变化的分片。分片与 manifest 均通过临时文件、同步落盘和 rename 替换。启动时校验缓存版本及分片元数据。损坏或中断写入的分片会从对应日志恢复。缺少有效 manifest 时可从当前版本的旧单文件快照迁移。索引写入只发生在缓存目录。
+- 子进程每 15 秒刷新一次。搜索发现索引超过 5 秒未刷新时也会触发刷新。后台刷新或重建已在运行时，查询使用最近发布的完整内存索引。读取或写入单个大型分片时，请求可能要等到该步骤结束。
 - 性能目标：首建 ≤ 5s（当前语料）、单次两字中文查询 ≤ 100ms。
 
 ## 4. Client 分片契约

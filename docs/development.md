@@ -51,7 +51,7 @@ DeepSeek Harness Web GUI 的会话全文搜索插件：**左侧栏全局搜索 +
 - 数据源：`$DSH_HOME/sessions/**/session.v4.jsonl.zstd`（默认 `~/.dsh/sessions`），**只读**，绝不修改原始文件。
 - 索引四类条目：`user`（用户提问）、`assistant`（助手正文，只取 text 块）、`tool`（工具调用参数 + 工具结果）、`thinking`（assistant 的 reasoning 块）。`system/message`、`developer/message` 与被压缩替换（replacement）的副本不入索引。
 - 每条索引记录：`sessionId`、`seq`、`turn`、`kind`、`surface`、`time`、规范化文本；`seq`/`turn`/`anchorSeq` 是定位依据。
-- 缓存：单文件 `$DSH_HOME/cache/dsh-conversation-search/index.v<version>.json`（当前 v3），原子写入（临时文件 + fsync + rename）；按每会话 `mtimeMs + size` 增量，仅重解析变化的文件；索引版本升级时旧缓存自动失效并在启动时清理。面板「重建索引」可一键全量重建。
+- 长期运行的搜索子进程负责查询、解码和持久化。缓存使用 `manifest.json` 与按会话分片的 JSON 文件。自动刷新只重解析、重写变化的分片，面板的“重建索引”会重新读取全部会话日志。
 - **子会话默认不参与搜索**：subagent 子会话无法作为主视图打开，点进去会跳错；它们仍入索引（可用 `includeSubagents=1` 显式查询），但默认结果只含能在侧栏打开的主会话。
 - 后台每 15 秒增量扫描一次会话目录；`/search` 前如距上次扫描超过 5 秒会先补扫，保证刚产生的消息可被搜到。
 - 当前语料规模（41 会话 / 11344 条 / 20.6M 字符）：全量首建约 1.4 秒，默认范围中文两字查询约 2–5 ms，全范围（含工具/思考）约 30–50 ms。
@@ -144,7 +144,7 @@ localStorage.setItem('dsh-conversation-search.highlight', JSON.stringify({
 - 回溯加载使用官方 `loadThrough(seq)`，它没有 AbortSignal：取消会立即关闭查找条并清空高亮/行闪、停在你当前的位置，后台分页仍会完成（无副作用）。
 - 消息高亮通过 CSS Custom Highlight API 实现（不修改聊天 DOM）。极老版本的 Chromium 若不支持该 API，会退化为只滚动、不染色。
 - 检索为子串扫描，语料涨到千万字符以上且实测不可接受时，才需要考虑 trigram 索引 + 两字回退（见需求文档附录）。
-- 索引缓存用**当前版本号文件名**（`index.v3.json`）：升级导致索引版本变化时旧缓存自动失效并重建，旧版本缓存文件在启动时清理，不会堆积。
+- 缓存升级时优先读取有效的分片 manifest。升级前的同版本单文件快照可用于首次迁移及回退，分片损坏时从会话日志恢复。
 - **工具完整输出/参数不一定在 transcript DOM 里**：官方对话只渲染紧凑工具行，全文要点「查看」在详情面板打开。因此工具命中的跳转最多定位到对应工具调用行并提示，无法把全文展开在对话流内。
 - 对话内查找条只扫描**已渲染**的文本：默认折叠的思考过程、未展开的工具卡片不会被查找条命中；全局搜索勾选「思考过程/工具输出」后跳转时会自动展开目标块。
 

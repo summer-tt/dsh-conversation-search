@@ -27,16 +27,18 @@
 | `DEFAULT_HITS_PER_SESSION` | 50 |
 | `DEFAULT_SESSION_HITS_CAP` | 500 |
 | `DEFAULT_KINDS` | `['user', 'assistant']`（面板默认只搜用户提问 + 助手回复） |
-| `CACHE_VERSION`（`paths.js`） | 3（= search-core `INDEX_VERSION`，缓存文件名 `index.v3.json`） |
+| `CACHE_VERSION`（`paths.js`） | 3（与 search-core `INDEX_VERSION` 一致） |
 
 ## 生命周期
 
-- `start()`：后台执行首次加载，返回“首建完成”的 promise；`apply` 只 `void start()`。顺序：先 `pruneStaleCacheFiles` 清理旧版本缓存，再读 `index.v3.json` → 命中则 `updateIndex`（mtime+size 增量）走 warm 路径；否则逐文件全量解码（cold）。完成后 `ready=true`。
-- 首建/重建使用 `discoverSessionFiles` + `indexOneSession` 逐文件执行，每文件后 `setImmediate` 让出事件循环。这样 `/status` 真的能观察到 `building/progress`，宿主也不会被一次性同步构建卡住；逐步复用 search-core 的单文件入口，没有复制解码/投影逻辑。
-- `refresh()`：增量扫描（`updateIndex`），只有 `mtimeMs+size` 变化的文件重解析；并发调用合并为一次，`_chain` 串行化所有构建/扫描。
-- 重建 `rebuild()`：忽略缓存全量重扫，构建完成后整体替换内存索引（失败保留旧索引）；构建中幂等。
-- `/search`（和触发它的 `_ensureFresh`）：距上次扫描超过 `staleMs`（5 s）先扫描再回答，保证“刚发的消息”能搜到。
-- `stop()`：中止在途构建、等待链收敛、清空状态；`apply` 的 disposer 里调用。
+Web Host 注册 HTTP 路由并管理搜索子进程。子进程加载缓存、定时刷新、执行查询和手动重建。Web Host 通过 IPC 传递调用参数和结果。插件卸载或重新挂载时停止旧子进程。单独修改已安装的子进程文件后，需重新挂载插件才能加载改动。
+
+Web Host 最多同时跟踪 16 个搜索请求，单次 IPC 请求以 30 秒为限。子进程异常退出后，Host 最多连续重试三次。HTTP 请求不携带索引对象，单个 IPC 响应超过 128 MiB 时返回 `500 internal`。
+
+- `start()` 优先读取分片缓存。缺少有效分片 manifest 时读取同版本单文件快照或从会话日志重建。
+- `refresh()` 通过 `mtimeMs` 和 `size` 判断会话日志是否变化。并发刷新合并为一次，构建和刷新串行执行。
+- `rebuild()` 从日志重新构建完整索引。旧内存索引在新索引发布前仍可查询。构建期间重复请求共用同一次重建。
+- `stop()` 中止在途构建并等待当前操作结束。
 
 ## HTTP
 
@@ -58,22 +60,14 @@ subagent 子会话：`search-core.isSubagentSession(meta)` 判 `parentSession` �
 
 所有响应 `cache-control: no-store`；非 loopback 请求 403。桌面 Electron 的渲染层 fetch 由主进程转发到本机 Host HTTP 端口（源码 `desktop-main.js` 的 `forwardWebRequest`），socket 地址也是 loopback，围栏成立。
 
-## 缓存（有意偏离契约 §3 的布局）
+## 缓存
 
-按 Lead 决定（2026-10-29）改用**单文件**版本化缓存 `$DSH_HOME/cache/dsh-conversation-search/index.v<INDEX_VERSION>.json`（当前 `index.v3.json`）：
+`manifest.json` 保存会话文件的大小、修改时间和条目数量。`sessions/<id>.json` 保存每个会话的条目及定位元数据。每次刷新只写有变化的分片，再更新 manifest 和清理孤立分片。某个分片与 manifest 不一致时，从原始会话日志恢复该分片。同版本的旧 `index.v3.json` 保留用于迁移和回退。
 
-- `writeIndexFile`：同目录 `wx` 临时文件 → write → fsync → rename（0600/0700），损坏可重建；
-- 内容就是 search-core 的索引文档（`{version,builtAt,sessions:{id:{file,size,mtimeMs,meta,entries,chars,issues}}}`）；
-- 增量判据仍是每会话 `size+mtimeMs`，未变化直接复用内存/缓存记录；变更文件重解析；删除会话删除记录；
-- 契约整改前的 `manifest.json + sessions/<id>.json` 方案在 `search-core` 里也有实现，本服务**不混用**。理由：单文件代码路径少、原子性一眼可证，实测 14.4 MB / 写 ≈50 ms / 读 ≈25–60 ms。
-- **启动清理**（`paths.pruneStaleCacheFiles`）：删除同目录下**旧版本**的 `index.v*.json` 与开发期遗留的 `selftest.log`；不属于本插件的文件一律不动，失败只记 debug。
+标题按 `session/title`、首条当前用户消息、默认标题的顺序取值。真实标题事件随会话更新写入索引。
 
-标题回退（契约 §3）在 Host 层补齐：`session/title`（取 seq 最大）→ 首条 current 用户消息文本折叠空白后前 40 个码点 → `未命名会话`。该回退值随索引落盘；真实标题事件出现后（文件变化）自然覆盖。
+## 历史实现记录
 
-## 与契约/Lead 决策的偏差
-
-1. **缓存单文件**：见上，Lead 已批准。
-2. **首建/重建不直接调 `buildIndex`**：改为 `discoverSessionFiles + indexOneSession` 的逐文件异步循环（每文件让出事件循环），否则同步 0.5 s 构建期间 `/status` 无法返回 `progress`，也不满足“不阻塞宿主”。单文件解码/投影仍然 100% 复用 search-core。
 3. **`status.error` 只报不可恢复失败**：`torn-tail`、`bad-jsonl` 是活跃会话的正常现象（写批窗口/崩溃尾），不抬成面板错误，避免常驻警告；它们记录在 `lastScan.issueCodes`。
 4. **排序沿用 `search-core.searchIndex`**：按“会话内最新命中时间”倒序（契约 §2 原文），同时满足 Lead “用 searchIndex 结果” 的要求。
 5. **`tool/call` 入索引**（`kind:'tool'`、`surface:'log-only'`、`anchorSeq` 指向其后 surface 节点），`assistant` 正文只取 `text` 块、`user/message` 只取 `source.kind==='user'`：均按更新后的契约 §3 / Lead 纠正执行，search-core 默认值即为该语义。
@@ -133,7 +127,7 @@ subagent 子会话：`search-core.isSubagentSession(meta)` 判 `parentSession` �
 - **id-less header**：契约要求 `sessionId` 缺失时用目录名去 `session-` 前缀。冷建/重建已支持（`_indexArtifact` 兜底）；但增量刷新走 `updateIndex`，这类文件一旦**变化**会记 `no-session-id` 失败并保留旧记录（真实语料 header 必有 id，属防御性分支）。
 - **活会话 ≤200 ms 批窗口**：索引滞后于内存事件最多一个写批窗口；`/search` 的 5 s 扫描兜底覆盖“刚发的消息”，未做 `ctx.sessions` live 叠加。
 - **缓存陈旧判据**只认 `mtimeMs+size`；同大小且 mtime 未变的原地改写不会被发现（官方日志只追加，不会发生）。
-- **索引体积/落盘成本随 thinking 增长**：thinking 文本占本机索引字符的 37%（7.08 M）。单文件缓存 25 MB，任何会话变化都会在 refresh 链里同步重写一次（≈150 ms，每 15 s 至多一次；无变化仅 1.6 ms）。如需进一步降抖动，可在服务层加“持久化节流/异步写”，本任务未做（属性能优化，非需求）。
+- **单文件缓存基线（迁移前）**：thinking 文本占本机索引字符的 37%（7.08 M）。单文件缓存 25 MB，任何会话变化都会在 refresh 链里同步重写一次（≈150 ms，每 15 s 至多一次；无变化仅 1.6 ms）。当前版本使用按会话分片的缓存，历史测量值仅供对照。
 - **跨进程并发**无写锁：两个 Host 进程共用同一 `$DSH_HOME` 时缓存可能互相覆盖；单用户桌面场景可接受（索引可重建）。
 - **Electron 桌面路由可达性**依赖主进程把 `dsh-app://` 请求转发到 loopback HTTP（源码已确认）；若将来改成直接内部 dispatch，本插件路由需改用 `ctx.connection.fetch.register`。
 - **Host 运行时是 Electron 的 Node**：本机 Desktop 0.2.1-rc.3 实为 Node 24.21（不是 CLI 的 Node 26）。任何只写 Node 26 才有的 API 的行为都必须在 Electron 运行时复核；本次多帧解码问题即由此暴露。
