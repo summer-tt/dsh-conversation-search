@@ -653,6 +653,78 @@ describe('index build, incremental update and persistence', () => {
     assert.ok(updated.stats.removed > 0);
   });
 
+  for (const level of ['root', 'project', 'session']) {
+    test(`updateIndex keeps only valid local logs through ${level} EIO and recovers on the next scan`, () => {
+      const home = fs.mkdtempSync(path.join(TEST_DIR, 'fault-'));
+      const local = path.join(home, 'sessions');
+      const file = writeSession(local, PROJECT, 'held', [userEvent(0, 'retained')]);
+      const gone = writeSession(local, 'other', 'gone', [userEvent(0, 'deleted')]);
+      const foreign = writeSession(`${local}-copy`, PROJECT, 'foreign', [userEvent(0, 'outside')]);
+      const { index } = buildIndex({ root: local });
+      const blocked = { root: local, project: path.dirname(path.dirname(file)), session: path.dirname(file) }[level];
+      const probes = [];
+      const inject = (code) => ({
+        ...fs,
+        lstatSync(candidate) {
+          probes.push(candidate);
+          return fs.lstatSync(candidate);
+        },
+        readdirSync(dir, options) {
+          if (dir === blocked) throw Object.assign(new Error('directory unavailable'), { code });
+          return fs.readdirSync(dir, options);
+        },
+      });
+      fs.unlinkSync(gone);
+      fs.appendFileSync(file, frame([assistantEvent(1, 'recovered')]));
+      const malformed = [
+        foreign, file.replace('held', 'held/../held'), `${file}.tmp`, `${file}\0`,
+        path.join(path.dirname(file), 'nested', 'session.jsonl'),
+      ];
+      for (const [i, bad] of malformed.entries()) index.sessions[`bad${i}`] = { ...index.sessions.held, file: bad };
+      const failed = updateIndex(index, { root: local, fs: inject('EIO') });
+      assert.deepEqual(Object.keys(failed.index.sessions), ['held']);
+      assert.ok(probes.every((candidate) => candidate.startsWith(`${local}${path.sep}`) && !malformed.includes(candidate)));
+      assert.equal(failed.stats.reused, 1);
+      assert.equal(failed.stats.removed, malformed.length + 1);
+      assert.deepEqual(failed.stats.issues.map(({ file, code }) => [file, code]), [[blocked, 'EIO']]);
+      assert.equal(searchIndex(failed.index, 'retained').totalHits, 1);
+      assert.equal(searchIndex(failed.index, 'recovered').totalHits, 0);
+      const recovered = updateIndex(failed.index, { root: local });
+      assert.equal(searchIndex(recovered.index, 'recovered').totalHits, 1);
+      assert.deepEqual(recovered.stats.issues, []);
+      const missing = updateIndex(recovered.index, { root: local, fs: inject('ENOENT') });
+      assert.deepEqual(missing.index.sessions, {});
+      assert.deepEqual(missing.stats.issues, []);
+    });
+  }
+
+  test('project EIO never follows a replaced session directory or retains superseded logs in a healthy sibling', () => {
+    const local = fs.mkdtempSync(path.join(TEST_DIR, 'linked-'));
+    const outside = fs.mkdtempSync(path.join(TEST_DIR, 'outside-'));
+    const linked = writeSession(local, PROJECT, 'linked', [userEvent(0, 'stale')]);
+    const foreign = writeSession(outside, PROJECT, 'foreign', [userEvent(0, 'private')]);
+    writeSession(local, PROJECT, 'kept', [userEvent(0, 'kept')]);
+    const sibling = writeSession(local, `${PROJECT}-other`, 'old', [userEvent(0, 'stale')]);
+    const { index } = buildIndex({ root: local });
+    fs.renameSync(path.dirname(linked), path.join(outside, 'previous'));
+    fs.symlinkSync(path.dirname(foreign), path.dirname(linked), 'junction');
+    writeArtifact(path.join(path.dirname(sibling), 'session.v5.jsonl.zstd'), [[header('new'), userEvent(0, 'fresh')]]);
+    const result = updateIndex(index, {
+      root: local,
+      fs: {
+        ...fs,
+        readdirSync(dir, options) {
+          if (dir === path.join(local, PROJECT)) throw Object.assign(new Error('I/O'), { code: 'EIO' });
+          return fs.readdirSync(dir, options);
+        },
+      },
+    });
+    assert.deepEqual(Object.keys(result.index.sessions).sort(), ['kept', 'new']);
+    assert.equal(result.stats.removed, 2);
+    assert.equal(result.stats.parsed, 1);
+    assert.equal(searchIndex(result.index, 'fresh').totalHits, 1);
+  });
+
   test('updateIndex drops sessions whose directory disappeared', () => {
     const { index } = buildIndex({ root });
     fs.rmSync(path.join(root, PROJECT, 'session-b'), { recursive: true, force: true });
