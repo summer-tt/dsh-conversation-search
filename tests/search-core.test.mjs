@@ -641,6 +641,18 @@ describe('index build, incremental update and persistence', () => {
     assert.equal(searchIndex(updated.index, '残留').totalHits, 1);
   });
 
+  test('updateIndex drops records from a different root without probing their paths', () => {
+    const { index } = buildIndex({ root });
+    const empty = fs.mkdtempSync(path.join(TEST_DIR, 'empty-'));
+    const updated = updateIndex(index, {
+      root: empty,
+      fs: { ...fs, existsSync: () => assert.fail('unexpected cached path probe') },
+    });
+    assert.deepEqual(updated.index.sessions, {});
+    assert.equal(updated.stats.removed, Object.keys(index.sessions).length);
+    assert.ok(updated.stats.removed > 0);
+  });
+
   test('updateIndex drops sessions whose directory disappeared', () => {
     const { index } = buildIndex({ root });
     fs.rmSync(path.join(root, PROJECT, 'session-b'), { recursive: true, force: true });
@@ -810,6 +822,8 @@ describe('contract cache layout (manifest + per-session shards)', () => {
       process.exit(0); // no generator.return() and no finally
     `, target], { encoding: 'utf8', timeout: 5000 });
     assert.equal(child.status, 0, child.stderr);
+    const marker = JSON.parse(fs.readFileSync(path.join(target, 'writing'), 'utf8'));
+    assert.deepEqual(marker, { version: INDEX_VERSION, shardFormat: 2 });
     assert.equal(readIndexCache(target).warnings.length, 1);
     assert.equal(writeIndexCache(target, buildIndex({ root }).index).shardsWritten, 2);
     assert.deepEqual(readIndexCache(target).warnings, []);

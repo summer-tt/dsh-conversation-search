@@ -362,6 +362,31 @@ describe('index lifecycle', () => {
     assert.equal(result.totalSessions, 1);
   });
 
+  for (const layout of ['shards', 'legacy']) {
+    it(`ignores copied ${layout} from another Home even when its logs still exist`, async (t) => {
+      const source = createHarness();
+      const target = createHarness();
+      t.after(() => source.cleanup());
+      t.after(() => target.cleanup());
+      seedTwoSessions(source);
+      const original = source.service();
+      await original.start();
+      const copy = target.service();
+      if (layout === 'shards') {
+        fs.cpSync(original.paths.cacheDir, copy.paths.cacheDir, { recursive: true });
+      } else {
+        fs.mkdirSync(copy.paths.cacheDir, { recursive: true });
+        fs.writeFileSync(copy.paths.indexPath, JSON.stringify(original.index));
+      }
+      await copy.start();
+      assert.equal(copy.status().sessions, 0);
+      assert.equal((await copy.search('全家桶')).totalSessions, 0);
+      assert.equal((await original.search('全家桶')).totalSessions, 1);
+      const manifest = JSON.parse(fs.readFileSync(path.join(copy.paths.cacheDir, 'manifest.json'), 'utf8'));
+      assert.deepEqual(manifest.sessions, {});
+    });
+  }
+
   it('migrates a legacy cache and rewrites only the changed session shard', async (t) => {
     const harness = createHarness();
     t.after(() => harness.cleanup());
@@ -492,6 +517,37 @@ describe('index lifecycle', () => {
       assert.equal(service.status().sessions, 2);
       assert.equal(fs.readFileSync(manifest, 'utf8'), raw);
       assert.equal(fs.readFileSync(shard, 'utf8'), 'future');
+      await service.stop();
+    }
+  });
+
+  it('leaves newer shards intact when an upgrade exits before publishing the manifest', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const first = harness.service();
+    await first.start();
+    const { cacheDir } = first.paths;
+    const manifest = path.join(cacheDir, 'manifest.json');
+    const committed = fs.readFileSync(manifest, 'utf8');
+    const marker = path.join(cacheDir, 'writing');
+    const shard = path.join(cacheDir, 'sessions', `${Object.keys(first.index.sessions)[0]}.json`);
+    const extra = path.join(cacheDir, 'sessions', 'not-yet-committed.json');
+    await first.stop();
+    fs.writeFileSync(shard, 'future replacement');
+    fs.writeFileSync(extra, 'future addition');
+    for (const format of [{ version: 4, shardFormat: 2 }, { version: 3, shardFormat: 3 }]) {
+      const raw = JSON.stringify(format);
+      fs.writeFileSync(marker, raw);
+      const service = harness.service();
+      await service.start();
+      await service.refresh();
+      await service.rebuild();
+      assert.equal(service.status().sessions, 2);
+      assert.equal(fs.readFileSync(marker, 'utf8'), raw);
+      assert.equal(fs.readFileSync(manifest, 'utf8'), committed);
+      assert.equal(fs.readFileSync(shard, 'utf8'), 'future replacement');
+      assert.equal(fs.readFileSync(extra, 'utf8'), 'future addition');
       await service.stop();
     }
   });
