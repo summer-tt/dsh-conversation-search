@@ -1,6 +1,11 @@
 {
   "name": "@itstartstosnow/dsh-conversation-search",
-  "version": "0.1.2-worker.1",
+  "version": "0.1.1+1.0",
+  "x-fork": {
+    "upstream": "itstartstosnow/dsh-conversation-search",
+    "upstreamVersion": "0.1.1",
+    "upstreamCommit": "cc56e841dba5b0b055a0f6172d04ddf9b3f6d211"
+  },
   "description": "Full-text conversation search for the DeepSeek Harness Web GUI: a sidebar panel that searches every session and jumps to the matching message, plus an in-conversation find bar with match navigation.",
   "type": "module",
   "main": "index.js",
