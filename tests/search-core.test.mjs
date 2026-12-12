@@ -2,6 +2,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
@@ -21,27 +22,24 @@ import {
   collapseText,
   foldForSearch,
   getEntry,
-  loadOrBuildIndexCache,
   readIndexCache,
-  writeIndexCache,
+  writeIndexCacheSteps,
+  manifestStamp,
   inheritedEventCount,
   isSubagentSession,
-  loadOrBuildIndex,
   makeSnippet,
   normalizeText,
   reasoningText,
-  readIndexFile,
   readSessionLog,
   scanZstdFrames,
   searchIndex,
   substringMatches,
   updateIndex,
-  writeIndexFile,
 } from '../lib/search-core.js';
 
 // #region fixture helpers
 
-const TEST_DIR = fs.mkdtempSync(path.join(import.meta.dirname, '.tmp-search-core-'));
+const TEST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'search-core-'));
 
 /** A synthetic v4 session header row. */
 function header(sessionId, cwd = '/tmp/example-project') {
@@ -202,20 +200,24 @@ describe('session artifact decoding', () => {
 
 // #endregion
 
-// #region real session corpus
+// #region synthetic session corpus
 
-describe('real session corpus', () => {
-  const root = defaultSessionsRoot();
-  const files = discoverSessionFiles(root);
+describe('synthetic session corpus', () => {
+  const root = defaultSessionsRoot({ DSH_HOME: TEST_DIR });
+  const file = writeSession(root, PROJECT, 'session-demo', [
+    userEvent(0, 'question'), assistantEvent(1, 'answer'),
+    { type: 'session/title', seq: 2, time: 1_790_000_000_102, data: { title: 'Demo' } },
+  ]);
 
-  test('discovers canonical v4 artifacts under $DSH_HOME/sessions', { skip: files.length === 0 }, () => {
-    assert.ok(files.length > 0);
-    assert.ok(files.every((artifact) => /session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/u.test(artifact.file)));
-    assert.ok(files.every((artifact) => artifact.version >= 4 || artifact.compression === 'zstd'));
+  test('discovers canonical v4 artifacts under the fixture home', () => {
+    const files = discoverSessionFiles(root);
+    assert.deepEqual(files.map((artifact) => artifact.file), [file]);
+    assert.equal(files[0].version, 4);
+    assert.equal(files[0].compression, 'zstd');
   });
 
-  test('parses a real log and projects conversation entries', { skip: files.length === 0 }, () => {
-    const log = readSessionLog(files[files.length - 1].file);
+  test('parses a multi-frame v4 log and projects conversation entries', () => {
+    const log = readSessionLog(file);
     assert.ok(log.header && typeof log.header.id === 'string');
     assert.ok(log.events.length > 0);
     // Contiguous 0-based seq is a core invariant of the v4 log.
@@ -451,7 +453,6 @@ describe('substring matching', () => {
 
 describe('index build, incremental update and persistence', () => {
   const root = path.join(TEST_DIR, 'corpus');
-  const indexPath = path.join(TEST_DIR, 'cache', 'index.json');
 
   before(() => {
     writeSession(root, PROJECT, 'session-a', [userEvent(0, '第一个会话的正文'), toolResultEvent(1, '工具输出：磁盘剩余 42 GB')]);
@@ -650,43 +651,6 @@ describe('index build, incremental update and persistence', () => {
     writeSession(root, PROJECT, 'session-b', [userEvent(0, '第二个会话提到全家 桶装水')]);
   });
 
-  test('writeIndexFile / readIndexFile round-trip through an atomic replacement', () => {
-    const { index } = buildIndex({ root });
-    const written = writeIndexFile(indexPath, index);
-    assert.ok(written.bytes > 0);
-    assert.deepEqual(fs.readdirSync(path.dirname(indexPath)).filter((name) => name.endsWith('.tmp')), []);
-    const loaded = readIndexFile(indexPath);
-    assert.equal(loaded.corrupt, false);
-    assert.equal(loaded.index.version, INDEX_VERSION);
-    assert.deepEqual(Object.keys(loaded.index.sessions).sort(), Object.keys(index.sessions).sort());
-  });
-
-  test('readIndexFile flags a corrupt cache and loadOrBuildIndex rebuilds it', () => {
-    fs.mkdirSync(path.dirname(indexPath), { recursive: true });
-    fs.writeFileSync(indexPath, '{"version":1,"sessions":{}} trailing garbage');
-    const loaded = readIndexFile(indexPath);
-    assert.equal(loaded.index, null);
-    assert.equal(loaded.corrupt, true);
-    assert.match(loaded.reason, /invalid JSON/u);
-
-    const recovered = loadOrBuildIndex(indexPath, { root });
-    assert.equal(recovered.rebuilt, true);
-    assert.equal(recovered.load.corrupt, true);
-    assert.ok(Object.keys(recovered.index.sessions).length >= 2);
-    assert.equal(readIndexFile(indexPath).corrupt, false);
-  });
-
-  test('loadOrBuildIndex reuses a valid cache and refreshes changed sessions', () => {
-    const first = loadOrBuildIndex(indexPath, { root });
-    assert.equal(first.rebuilt, false);
-    assert.equal(first.stats.parsed, 0);
-    const file = path.join(root, PROJECT, 'session-c', 'session.v4.jsonl.zstd');
-    fs.appendFileSync(file, frame([assistantEvent(1, '缓存刷新后能搜到海豹')]));
-    const second = loadOrBuildIndex(indexPath, { root });
-    assert.equal(second.stats.parsed, 1);
-    assert.equal(searchIndex(second.index, '海豹').totalHits, 1);
-  });
-
   test('readSessionLog is not confused by a stale temporary artifact', () => {
     const sessionDir = path.join(root, PROJECT, 'session-a');
     fs.writeFileSync(path.join(sessionDir, 'session.v4.jsonl.zstd.abc.tmp'), 'not a log');
@@ -712,9 +676,20 @@ describe('index build, incremental update and persistence', () => {
 
 // #region contract cache layout (manifest + shards)
 
+function writeIndexCache(cacheDir, index) {
+  const work = writeIndexCacheSteps(cacheDir, index);
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
 describe('contract cache layout (manifest + per-session shards)', () => {
   const root = path.join(TEST_DIR, 'cache-corpus');
-  const cacheDir = path.join(TEST_DIR, 'cache-layout');
+  function newCache() {
+    const cacheDir = fs.mkdtempSync(path.join(TEST_DIR, 'cache-layout-'));
+    writeIndexCache(cacheDir, buildIndex({ root }).index);
+    return cacheDir;
+  }
 
   before(() => {
     writeSession(root, PROJECT, 'session-a', [
@@ -727,6 +702,7 @@ describe('contract cache layout (manifest + per-session shards)', () => {
 
   test('writeIndexCache writes manifest + one shard per session', () => {
     const { index } = buildIndex({ root });
+    const cacheDir = fs.mkdtempSync(path.join(TEST_DIR, 'cache-layout-'));
     const stats = writeIndexCache(cacheDir, index);
     assert.ok(stats.manifestBytes > 0);
     assert.equal(stats.shardsWritten, 2);
@@ -747,7 +723,7 @@ describe('contract cache layout (manifest + per-session shards)', () => {
   });
 
   test('readIndexCache restores the thinking entry kind and type', () => {
-    const loaded = readIndexCache(cacheDir);
+    const loaded = readIndexCache(newCache());
     assert.equal(loaded.corrupt, false);
     assert.deepEqual(loaded.warnings, []);
     assert.deepEqual(Object.keys(loaded.index.sessions).sort(), ['session-a', 'session-b']);
@@ -790,6 +766,7 @@ describe('contract cache layout (manifest + per-session shards)', () => {
 
   test('writeIndexCache reuses unchanged shards and removes orphans', () => {
     const { index } = buildIndex({ root });
+    const cacheDir = newCache();
     const again = writeIndexCache(cacheDir, index);
     assert.equal(again.shardsWritten, 0);
     assert.equal(again.shardsReused, 2);
@@ -800,24 +777,63 @@ describe('contract cache layout (manifest + per-session shards)', () => {
     assert.deepEqual(fs.readdirSync(path.join(cacheDir, 'sessions')).sort(), ['session-a.json']);
   });
 
-  test('loadOrBuildIndexCache rebuilds a corrupt manifest and refreshes changed sessions', () => {
-    fs.writeFileSync(path.join(cacheDir, 'manifest.json'), '{not json');
-    const loaded = readIndexCache(cacheDir);
-    assert.equal(loaded.corrupt, true);
-    const rebuilt = loadOrBuildIndexCache(cacheDir, { root });
-    assert.equal(rebuilt.rebuilt, true);
-    assert.equal(rebuilt.load.corrupt, true);
-    assert.equal(Object.keys(rebuilt.index.sessions).length, 2);
+  test('a second process cannot write or prune shards until the writer releases the lock', () => {
+    const target = fs.mkdtempSync(path.join(TEST_DIR, 'concurrent-'));
+    const { index } = buildIndex({ root });
+    const writer = writeIndexCacheSteps(target, index);
+    assert.equal(writer.next().done, false);
+    assert.equal(writer.next().done, false); // one shard written, manifest not yet published
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { writeIndexCacheSteps, createIndex } from ${JSON.stringify(new URL('../lib/search-core.js', import.meta.url).href)};
+      try {
+        for (const _ of writeIndexCacheSteps(process.argv[1], createIndex())) {}
+        process.exitCode = 1;
+      } catch (error) {
+        if (error.errcode !== 5) throw error; // SQLITE_BUSY
+      }
+    `, target], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(fs.existsSync(path.join(target, 'manifest.json')), false);
+    assert.equal(writer.next().done, true);
+    assert.deepEqual(readIndexCache(target).warnings, []);
+    assert.equal(Object.keys(readIndexCache(target).index.sessions).length, 2);
+  });
 
-    const file = path.join(root, PROJECT, 'session-a', 'session.v4.jsonl.zstd');
-    fs.appendFileSync(file, frame([userEvent(3, '缓存刷新后能搜到海豹')]));
-    const refreshed = loadOrBuildIndexCache(cacheDir, { root });
-    assert.equal(refreshed.rebuilt, false);
-    assert.equal(refreshed.stats.parsed, 1);
-    assert.equal(searchIndex(refreshed.index, '海豹').totalHits, 1);
+  test('a process that exits during publication leaves a recoverable cache', () => {
+    const target = newCache();
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import { writeIndexCacheSteps, readIndexCache } from ${JSON.stringify(new URL('../lib/search-core.js', import.meta.url).href)};
+      const target = process.argv[1];
+      const writer = writeIndexCacheSteps(target, readIndexCache(target).index, { force: true });
+      writer.next();
+      writer.next();
+      process.exit(0); // no generator.return() and no finally
+    `, target], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(readIndexCache(target).warnings.length, 1);
+    assert.equal(writeIndexCache(target, buildIndex({ root }).index).shardsWritten, 2);
+    assert.deepEqual(readIndexCache(target).warnings, []);
+    assert.equal(fs.existsSync(path.join(target, 'writing')), false);
+  });
+
+  test('rejects a stale scan and releases the writer after cancellation', () => {
+    const target = fs.mkdtempSync(path.join(TEST_DIR, 'stale-'));
+    const { index } = buildIndex({ root });
+    writeIndexCache(target, index);
+    const expectedStamp = manifestStamp(target);
+    const interrupted = writeIndexCacheSteps(target, index, { force: true });
+    interrupted.next();
+    interrupted.next();
+    interrupted.return();
+    assert.equal(writeIndexCache(target, index).shardsWritten, 2);
+    assert.throws(() => writeIndexCacheSteps(target, createIndex(), { expectedStamp }).next(), { code: 'cache-changed' });
+    const loaded = readIndexCache(target);
+    assert.deepEqual(loaded.warnings, []);
+    assert.equal(Object.keys(loaded.index.sessions).length, 2);
   });
 
   test('a corrupt shard is a warning, not a blank index', () => {
+    const cacheDir = newCache();
     fs.writeFileSync(path.join(cacheDir, 'sessions', 'session-b.json'), 'garbage');
     const loaded = readIndexCache(cacheDir);
     assert.equal(loaded.corrupt, false);

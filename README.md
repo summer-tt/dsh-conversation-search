@@ -103,7 +103,8 @@ localStorage.setItem('dsh-conversation-search.highlight', JSON.stringify({
 
 - 开发文档（实现细节、索引语义、验收记录）：[docs/development.md](docs/development.md)
 - 接口与索引契约：[docs/api-contract.md](docs/api-contract.md)
-- 测试：`node --test`（87 条）；构建浏览器端 bundle：`node build-client.mjs`
+- 运行 `npm test`，每个测试文件使用独立的临时目录和合成会话。
+- 运行 `node build-client.mjs` 构建浏览器端 bundle。
 
 ## 许可证
 

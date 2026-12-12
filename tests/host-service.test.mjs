@@ -26,7 +26,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { after, describe, it } from 'node:test';
 
-import { writeIndexFile } from '../lib/search-core.js';
+import { resolvePaths } from '../lib/host/paths.js';
 import { createSearchService } from '../lib/host/service.js';
 import { createRoutes } from '../lib/host/routes.js';
 import { isLoopbackAddress, isLoopbackRequest } from '../lib/host/access.js';
@@ -369,7 +369,7 @@ describe('index lifecycle', () => {
     const first = harness.service();
     await first.start();
     const { cacheDir, indexPath } = first.paths;
-    writeIndexFile(indexPath, first.index);
+    fs.writeFileSync(indexPath, JSON.stringify(first.index));
     await first.stop();
     fs.rmSync(path.join(cacheDir, 'manifest.json'));
 
@@ -390,6 +390,35 @@ describe('index lifecycle', () => {
     assert.equal(fs.statSync(path.join(shardDir, untouchedShard)).ino, unchangedBefore);
     assert.notEqual(fs.statSync(path.join(shardDir, changedShard)).ino, changedBefore);
     assert.equal((await service.search('SHARD-REFRESH-MARKER')).totalSessions, 1);
+  });
+
+  it('serves the in-memory index while another writer is busy and retries on refresh', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const service = harness.service();
+    const { cacheDir, indexPath } = service.paths;
+    const manifest = path.join(cacheDir, 'manifest.json');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(indexPath, '{damaged legacy snapshot');
+    const { DatabaseSync } = await import('node:sqlite');
+    const lock = new DatabaseSync(path.join(cacheDir, 'writer.sqlite'));
+    try {
+      lock.exec('BEGIN EXCLUSIVE');
+      await service.start();
+      assert.equal(service.lastScan.kind, 'cold');
+      assert.equal((await service.search('全家桶')).totalSessions, 1);
+      assert.equal(fs.existsSync(manifest), false);
+    } finally {
+      lock.close();
+    }
+    await service.refresh();
+    assert.equal(service.lastScan.parsed, 0);
+    assert.equal(fs.readFileSync(indexPath, 'utf8'), '{damaged legacy snapshot');
+    assert.equal(fs.existsSync(manifest), true);
+    const warm = harness.service();
+    await warm.start();
+    assert.equal(warm.lastScan.reused, 2);
   });
 
   it('repairs a shard left ahead of its manifest by an interrupted write', async (t) => {
@@ -431,6 +460,42 @@ describe('index lifecycle', () => {
     assert.equal((await second.search('卸载')).totalSessions, 1);
   });
 
+  it('normalizes explicit and environment home paths like Core', () => {
+    for (const [raw, expected] of [
+      ['~', os.homedir()], ['~/example', path.join(os.homedir(), 'example')],
+      ['~\\example', path.join(os.homedir(), 'example')], ['   ', path.join(os.homedir(), '.dsh')],
+      ['relative', path.resolve('relative')], [`${os.homedir()}/a/../b`, path.join(os.homedir(), 'b')],
+    ]) {
+      const paths = resolvePaths({ DSH_HOME: raw });
+      assert.equal(paths.dshHome, expected);
+      assert.equal(paths.sessionsRoot, path.join(expected, 'sessions'));
+      assert.equal(paths.cacheDir, path.join(expected, 'cache', 'dsh-conversation-search'));
+    }
+    assert.equal(resolvePaths({ DSH_HOME: 'ignored' }, { dshHome: '~\\override' }).dshHome, path.join(os.homedir(), 'override'));
+  });
+
+  it('serves logs without overwriting newer manifests or pruning their shards', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const service = harness.service();
+    const { cacheDir } = service.paths;
+    const manifest = path.join(cacheDir, 'manifest.json');
+    const shard = path.join(cacheDir, 'sessions', 'future.json');
+    fs.mkdirSync(path.dirname(shard), { recursive: true });
+    fs.writeFileSync(shard, 'future');
+    for (const version of [{ version: 4 }, { version: 3, shardFormat: 3 }]) {
+      const raw = JSON.stringify({ ...version, sessions: {} });
+      fs.writeFileSync(manifest, raw);
+      await service.start();
+      await service.rebuild();
+      assert.equal(service.status().sessions, 2);
+      assert.equal(fs.readFileSync(manifest, 'utf8'), raw);
+      assert.equal(fs.readFileSync(shard, 'utf8'), 'future');
+      await service.stop();
+    }
+  });
+
   it('invalidates and prunes a cache written by an older index version', async (t) => {
     const harness = createHarness();
     t.after(() => harness.cleanup());
@@ -441,12 +506,15 @@ describe('index lifecycle', () => {
     await first.stop();
     const manifest = path.join(first.paths.cacheDir, 'manifest.json');
     const oldPath = path.join(first.paths.cacheDir, 'index.v2.json');
+    const future = path.join(first.paths.cacheDir, 'index.v10.json');
+    fs.writeFileSync(future, 'future');
     fs.writeFileSync(oldPath, JSON.stringify({ version: 2, sessions: {} }));
     fs.rmSync(manifest);
 
     const second = harness.service();
     await second.start();
     assert.equal(second.lastScan.kind, 'cold', 'an older index version must be rebuilt');
+    assert.equal(fs.readFileSync(future, 'utf8'), 'future');
     assert.equal(fs.existsSync(oldPath), false, 'the stale cache file is pruned on startup');
     assert.ok(fs.existsSync(manifest), 'the manifest was written');
     assert.equal(second.status().sessions, 2);

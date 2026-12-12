@@ -62,7 +62,9 @@ subagent 子会话：`search-core.isSubagentSession(meta)` 判 `parentSession` �
 
 ## 缓存
 
-`manifest.json` 保存会话文件的大小、修改时间和条目数量。`sessions/<id>.json` 保存每个会话的条目及定位元数据。每次刷新只写有变化的分片，再更新 manifest 和清理孤立分片。某个分片与 manifest 不一致时，从原始会话日志恢复该分片。同版本的旧 `index.v3.json` 保留用于迁移和回退。
+`manifest.json` 保存会话文件的大小、修改时间和条目数量。`sessions/<id>.json` 保存每个会话的条目及定位元数据。正常增量刷新只写有变化的分片，再更新 manifest 和清理孤立分片。某个分片与 manifest 不一致时，从原始会话日志恢复该分片。同版本的旧 `index.v3.json` 只读，用于迁移和回退。启动时只删除版本号更低的旧快照。遇到更高版本的 manifest 或分片格式时，搜索仍使用内存索引，并保留磁盘缓存。
+
+多个进程共享缓存目录时，写入进程通过 Node 内置的 `node:sqlite` 对 `writer.sqlite` 获取独占文件锁，直到分片、manifest 和孤立分片清理全部完成。SQLite 不保存会话内容。进程退出时，操作系统释放文件锁。若检测到上次写入遗留的 `writing` 标记，下次提交会重写所有分片。若无法获取文件锁，或扫描期间其他进程已替换 manifest，本次跳过写入，下次刷新重新扫描再尝试。运行时缺少 `node:sqlite` 时，搜索仍可用，但无法更新磁盘缓存。
 
 标题按 `session/title`、首条当前用户消息、默认标题的顺序取值。真实标题事件随会话更新写入索引。
 

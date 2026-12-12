@@ -111,8 +111,10 @@ docs/host-service.md     Host 半边模块、生命周期、偏差与实测
 docs/verification.md     真机验收记录（已脱敏）
 docs/requirements.md     功能需求文档
 docs/publishing.md       发布清单（GitHub / npm）
-tests/                   node:test 用例（87 条）
+tests/                   node:test 用例和临时环境配置
 ```
+
+运行 `npm test`。每个测试文件在独立临时工作目录下运行，使用临时 `HOME`、`DSH_HOME` 和 `DSH_AGENTS_HOME`。会话测试只使用合成日志，进程退出时清理临时目录。
 
 修改 `client/src/` 后执行 `node build-client.mjs`；Host 侧改动后重启 Harness 生效。
 

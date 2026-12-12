@@ -31,7 +31,7 @@
   "scripts": {
     "build": "node build-client.mjs",
     "check": "node build-client.mjs --check",
-    "test": "node --test"
+    "test": "node --import ./tests/isolate.mjs --test"
   },
   "keywords": [
     "deepseek-harness",

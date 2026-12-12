@@ -12,7 +12,7 @@
 
 1. 改 `package.json` 的 `version`，更新 `CHANGELOG.md`。
 2. `node build-client.mjs`（client.js 是产物，必须与 `client/src` 同步；CI 可用 `--check`）。
-3. `node --test`（87 条）。
+3. 运行 `npm test`，确认隔离环境下的全量测试通过。
 4. `npm_config_cache=/tmp/dcs-npm-cache npm pack --dry-run`，确认只含运行时文件 + README/LICENSE。
 5. `npm_config_cache=/tmp/dcs-npm-cache npm publish`（scoped 包已配置 `access: public`；若 npm 账号启用了发布 2FA，命令行会要求 OTP）。
 6. `git tag v<version> && git push --tags`。
