@@ -1083,6 +1083,47 @@ describe('incremental refresh', () => {
     assert.equal((await service.search('pending change')).totalSessions, 1);
   });
 
+  for (const operation of ['rebuild', 'refresh']) {
+    it(`${operation} uses the other writer's newer snapshot through EIO without rolling back disk`, async (t) => {
+      const harness = createHarness();
+      t.after(() => harness.cleanup());
+      const { first, second } = seedTwoSessions(harness);
+      const a = harness.service({ staleMs: 60_000 });
+      const b = harness.service();
+      await a.start();
+      await b.start();
+      appendSessionEvents(first.file, [userMessage(4, 'published by B')]);
+      await b.refresh();
+      assert.equal((await b.search('published by B')).totalSessions, 1);
+      assert.equal((await a.search('published by B')).totalSessions, 0);
+      const manifest = path.join(a.paths.cacheDir, 'manifest.json');
+      const committed = fs.readFileSync(manifest, 'utf8');
+      appendSessionEvents(second.file, [userMessage(3, 'pending sibling')]);
+      const list = fs.readdirSync;
+      const fault = t.mock.method(fs, 'readdirSync', (dir, options) => {
+        if (dir === first.sessionDir) throw Object.assign(new Error('directory unavailable'), { code: 'EIO' });
+        return list(dir, options);
+      });
+      const scan = await a[operation]();
+      assert.deepEqual(scan.issueCodes, ['EIO']);
+      assert.equal(fs.readFileSync(manifest, 'utf8'), committed);
+      assert.equal((await a.search('published by B')).totalSessions, 1);
+      assert.equal((await a.search('pending sibling')).totalSessions, 1);
+      const reader = harness.service();
+      await reader.start();
+      assert.equal((await reader.search('published by B')).totalSessions, 1);
+      await a.refresh();
+      assert.equal(fs.readFileSync(manifest, 'utf8'), committed, 'pending retry must also respect EIO');
+      fault.mock.restore();
+      await a.refresh();
+      assert.equal(a.status().error, null);
+      assert.notEqual(fs.readFileSync(manifest, 'utf8'), committed);
+      const recovered = harness.service();
+      assert.equal((await recovered.start()).parsed, 0);
+      assert.equal((await recovered.search('pending sibling')).totalSessions, 1);
+    });
+  }
+
   it('retries transient log reads on rebuild without preserving a corrupt replacement', async (t) => {
     const harness = createHarness();
     t.after(() => harness.cleanup());
