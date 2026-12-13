@@ -4,7 +4,9 @@ import path from 'node:path';
 
 // node --test runs each file in its own process. Keep the coordinator's cwd
 // unchanged so it can discover the suite and resolve the preload path.
-if (process.env.NODE_TEST_CONTEXT) {
+if (process.env.NODE_TEST_CONTEXT) isolate();
+
+export function isolate() {
   const cwd = process.cwd();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-search-'));
   const { PATH, SystemRoot } = process.env;

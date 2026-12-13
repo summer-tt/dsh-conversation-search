@@ -56,6 +56,18 @@ DeepSeek Harness Web GUI 的会话全文搜索插件：**左侧栏全局搜索 +
 - 后台每 15 秒增量扫描一次会话目录；`/search` 前如距上次扫描超过 5 秒会先补扫，保证刚产生的消息可被搜到。
 - 当前语料规模（41 会话 / 11344 条 / 20.6M 字符）：全量首建约 1.4 秒，默认范围中文两字查询约 2–5 ms，全范围（含工具/思考）约 30–50 ms。
 
+## 手动联测 Sidebar 归档与搜索恢复
+
+在 Search 仓库根目录运行以下命令。`SIDEBAR_ROOT` 指向已构建的 Better Sidebar 包根目录，其中应有 `lib/client.js`。`DSH_MODULES` 指向 DSH 的 `node_modules` 目录，其中应有 `@deepseek-ai/dsh-workspace`、`react` 和 `react-dom`。两个目录都要显式传入，请只使用可信的本地构建产物。
+
+```sh
+npm run test:sidebar -- "$SIDEBAR_ROOT" "$DSH_MODULES"
+```
+
+默认的 `npm test` 不运行这项跨仓联测。手动入口缺参、缺少依赖或遇到不兼容的 bundle 时以非零状态退出。联测为合成日志创建临时 Home，启动真实搜索子进程，不连接正在使用的 Web 服务。
+
+联测在 VM 内暴露 Sidebar 的标签页工厂，调用 Side Chat 的 `onClose` 和宿主 `WorkspaceRegistry` 的归档、恢复方法。它用临时文件代替宿主存储，模拟浏览器事件、会话上下文和 `sidechatDispose`，不验证浏览器渲染或 Cordis 挂载。归档后，调用方提供的 `isAccessible` 过滤该会话，原索引仍保留消息。联测随后注入项目目录 `EIO`，验证恢复会话后仍能查到旧内容，解除故障并重建后能查到追加的消息。
+
 ## 开发安装
 
 本插件是本地 bundle 目录，安装到当前 profile（如 `desktop`）：
