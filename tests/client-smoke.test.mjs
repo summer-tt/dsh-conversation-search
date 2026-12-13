@@ -598,7 +598,8 @@ test('apply is idempotent per context and leaves no listeners after dispose', ()
 })
 
 function historyFixture(options) {
-  const { definition, dom, highlights, windowListeners, mutate } = loadBundle(options)
+  const { definition, dom, highlights, windowListeners, mutate, sandbox } = loadBundle(options)
+  if (options?.clock) sandbox.performance = { now: options.clock }
   const client = definition.factory(makeRequire())
   const fake = createFakeContext()
   const { ctx } = fake
@@ -1255,8 +1256,24 @@ test('a same-key history row waits for the new reading sequence and scans the co
   assert.equal(requests, 1)
 })
 
+// Polling uses performance.now() for the same budget that setTimeout enforces.
+// Flush promise continuations between ticks so the next retry can arm its timer.
+function timedHistory(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const fixture = historyFixture({ clock: () => Date.now() })
+  const settle = async (predicate) => {
+    for (let elapsed = 0; elapsed <= 3000; elapsed += 50) {
+      await nextTurn()
+      if (predicate()) return
+      t.mock.timers.tick(50)
+    }
+    assert.fail('find state did not settle')
+  }
+  return { fixture, settle }
+}
+
 test('an unmapped page offers a chat remount instead of asking for repeated blind retries', async (t) => {
-  const fixture = historyFixture()
+  const { fixture, settle } = timedHistory(t)
   const { dom, session, setNode, publishPage } = fixture
   renderTestRows(dom.document)('tail', 120, 'Current needle')
   setNode('tail', 120)
@@ -1269,9 +1286,11 @@ test('an unmapped page offers a chat remount instead of asking for repeated blin
   }
   bar.openFindBar('needle')
   previous()
-  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  await settle(() => bar.getState().earlierStatus === 'find.earlierContinue')
+  assert.equal(Date.now(), 2000)
   previous()
-  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierReopen')
+  await settle(() => bar.getState().earlierStatus === 'find.earlierReopen')
+  assert.equal(Date.now(), 4000)
   assert.equal(requests, 1)
 })
 
@@ -1393,7 +1412,7 @@ test('Previous checks a host-published page before starting a more distant reque
 })
 
 test('a mounted placeholder for an older message cannot establish an empty page', async (t) => {
-  const fixture = historyFixture()
+  const { fixture, settle } = timedHistory(t)
   const { dom, session, setNode, publishPage, mutate } = fixture
   const mount = renderTestRows(dom.document)
   mount('tail', 120, 'Current message')
@@ -1410,12 +1429,12 @@ test('a mounted placeholder for an older message cannot establish an empty page'
   }
   bar.openFindBar('needle')
   previous()
-  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierReopen' || bar.getState().earlierStatus === 'find.earlierContinue')
+  await settle(() => bar.getState().earlierStatus === 'find.earlierReopen' || bar.getState().earlierStatus === 'find.earlierContinue')
   assert.equal(requests, 1)
   near.childNodes[0].nodeValue = 'Nearest needle'
   mutate([{ type: 'childList', target: mount.flow }])
   previous()
-  await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
+  await settle(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'near')
   assert.equal(requests, 1)
 })
 

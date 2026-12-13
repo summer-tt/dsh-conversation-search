@@ -150,13 +150,20 @@ describe('session artifact decoding', () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, Buffer.concat([headBatch, partialBatch.subarray(0, Math.floor(partialBatch.length / 2))]));
 
-    // One-shot whole-file decompression fails on a torn tail; the fallback must not.
-    assert.throws(() => zlib.zstdDecompressSync(fs.readFileSync(file)));
+    // Node 22 can return only the intact prefix, while Node 24 throws Z_BUF_ERROR.
+    // Check the actual boundary regardless of the native one-shot behavior.
+    const artifact = fs.readFileSync(file);
+    assert.equal(scanZstdFrames(artifact).tornStart, headBatch.length);
+    try {
+      assert.deepEqual(zlib.zstdDecompressSync(artifact), zlib.zstdDecompressSync(headBatch));
+    } catch (error) {
+      if (error.code !== 'Z_BUF_ERROR') throw error;
+    }
     const log = readSessionLog(file);
     assert.equal(log.header.id, 's-torn');
     assert.equal(log.events.length, 1);
     assert.equal(log.events[0].seq, 0);
-    assert.ok(log.stats.tornTailBytes > 0);
+    assert.equal(log.stats.tornTailBytes, Math.floor(partialBatch.length / 2));
     assert.ok(log.issues.length === 0 || log.issues.every((issue) => issue.code !== 'corrupt-frame'));
   });
 

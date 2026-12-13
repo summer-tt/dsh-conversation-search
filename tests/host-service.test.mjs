@@ -579,7 +579,7 @@ describe('index lifecycle', () => {
     const harness = createHarness();
     t.after(() => harness.cleanup());
     // `id: undefined` is dropped by JSON.stringify, modelling a header without id.
-    harness.write({
+    const { file } = harness.write({
       id: 'session-noid-0030',
       headerExtra: { id: undefined },
       events: [turnStart(0, 1), userMessage(1, '没有 header id 的日志 NOIDMARK')],
@@ -588,6 +588,9 @@ describe('index lifecycle', () => {
     await service.start();
     assert.deepEqual(Object.keys(service.index.sessions), ['noid-0030'], 'directory name minus the session- prefix');
     assert.equal((await service.search('NOIDMARK')).totalSessions, 1);
+    appendSessionEvents(file, [userMessage(2, 'updated without id')]);
+    await service.refresh();
+    assert.equal((await service.search('updated without id')).results[0].sessionId, 'noid-0030');
   });
 });
 
@@ -1021,6 +1024,86 @@ describe('incremental refresh', () => {
     const result = await service.search('STALEMARK');
     assert.equal(result.totalSessions, 1, 'search scanned before answering');
     assert.equal(service.lastScan.kind, 'refresh');
+  });
+
+  it('does not publish an empty snapshot when the sessions root is unreadable on cold start', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    seedTwoSessions(harness);
+    const service = harness.service();
+    const list = fs.readdirSync;
+    const fault = t.mock.method(fs, 'readdirSync', (dir, options) => {
+      if (dir === harness.sessionsRoot) throw Object.assign(new Error('root unavailable'), { code: 'EIO' });
+      return list(dir, options);
+    });
+    await service.start();
+    assert.equal(service.status().ready, false);
+    assert.equal(service.status().error.code, 'build-failed');
+    assert.equal(fs.existsSync(path.join(service.paths.cacheDir, 'manifest.json')), false);
+    fault.mock.restore();
+    await service.refresh();
+    assert.equal(service.status().sessions, 2);
+  });
+
+  it('reports a failed listing on cold start and preserves verified rebuild records across restart', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    const { first, second } = seedTwoSessions(harness);
+    const service = harness.service();
+    const list = fs.readdirSync;
+    let blocked = true;
+    t.mock.method(fs, 'readdirSync', (dir, options) => {
+      if (blocked && dir === first.sessionDir) throw Object.assign(new Error('directory unavailable'), { code: 'EIO' });
+      return list(dir, options);
+    });
+    const cold = await service.start();
+    assert.deepEqual(cold.issueCodes, ['EIO']);
+    assert.equal(service.status().error.code, 'partial-index');
+    assert.equal(service.status().sessions, 1);
+    blocked = false;
+    await service.refresh();
+    assert.equal(service.status().sessions, 2);
+    blocked = true;
+    appendSessionEvents(first.file, [userMessage(4, 'pending change')]);
+    appendSessionEvents(second.file, [userMessage(3, 'healthy sibling')]);
+    const rebuilt = await service.rebuild();
+    assert.deepEqual(rebuilt.issueCodes, ['EIO']);
+    assert.equal(rebuilt.reused, 1);
+    assert.equal(rebuilt.indexed, 1);
+    assert.equal((await service.search('卸载')).totalSessions, 1);
+    assert.equal((await service.search('healthy sibling')).totalSessions, 1);
+    await service.stop();
+    const warm = await service.start();
+    assert.equal(warm.kind, 'warm');
+    assert.equal((await service.search('卸载')).totalSessions, 1);
+    assert.equal((await service.search('pending change')).totalSessions, 0);
+    blocked = false;
+    await service.refresh();
+    assert.equal(service.status().error, null);
+    assert.equal((await service.search('pending change')).totalSessions, 1);
+  });
+
+  it('retries transient log reads on rebuild without preserving a corrupt replacement', async (t) => {
+    const harness = createHarness();
+    t.after(() => harness.cleanup());
+    const { first, second } = seedTwoSessions(harness);
+    const service = harness.service();
+    await service.start();
+    fs.writeFileSync(second.file, 'damaged');
+    appendSessionEvents(first.file, [userMessage(4, 'retry marker')]);
+    const read = fs.readFileSync;
+    const fault = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      if (file === first.file) throw Object.assign(new Error('read error'), { code: 'EIO' });
+      return read(file, ...args);
+    });
+    const scan = await service.rebuild();
+    assert.equal(scan.reused, 1);
+    assert.equal(scan.skipped, 2);
+    assert.equal((await service.search('卸载')).totalSessions, 1);
+    assert.equal((await service.search('打包')).totalSessions, 0);
+    fault.mock.restore();
+    await service.refresh();
+    assert.equal((await service.search('retry marker')).totalSessions, 1);
   });
 
   it('rebuild re-reads every log and clears stale index state', async (t) => {

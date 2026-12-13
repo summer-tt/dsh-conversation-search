@@ -6,12 +6,12 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `index.js` | Host 入口：`export const inject = ['webServer']`、`export function apply(ctx)`。创建服务、注册路由、后台首建、`ctx.effect` 内定时增量扫描；`apply` 不等索引。 |
-| `lib/host/paths.js` | `$DSH_HOME` / sessions 根 / cache 根解析，索引文件路径，目录创建，原子写工具，旧版本缓存清理（`pruneStaleCacheFiles`）。 |
+| `index.js` | Host 入口：`export const inject = ['webServer']`、`export function apply(ctx)`。注册路由和 `conversationSearch` 服务，启动搜索子进程，卸载时注销路由并停止子进程。 |
+| `lib/host/paths.js` | `$DSH_HOME` / sessions 根 / cache 根解析，索引文件路径，旧版本缓存清理（`pruneStaleCacheFiles`）。 |
 | `lib/host/access.js` | loopback 围栏：`127/8`、`::1`、`::ffff:127/8`，其余 403。 |
 | `lib/host/service.js` | `SearchService`：加载/首建/增量/重建、status、search/sessionHits/message、`kinds` 范围、subagent 默认排除、缓存落盘。纯 Node，可脱离 Cordis 测试。 |
 | `lib/host/routes.js` | 5 条 `kind:'exact'` 路由 + 统一信封 + `kinds`/`includeSubagents` 参数解析 + 错误码映射；不依赖 Cordis，可单测。 |
-| `tests/host-service.test.mjs` | 39 条 `node:test`；临时 `DSH_HOME` + 现场构造的多帧 zstd 日志，不写真实 `~/.dsh`。 |
+| `tests/host-service.test.mjs` | `node:test`；临时 `DSH_HOME` + 现场构造的多帧 zstd 日志，不写真实 `~/.dsh`。 |
 
 所有解码、事件投影（含 thinking）、规范化、匹配、snippet、缓存文档序列化均来自 `lib/search-core.js`；Host 层没有第二份实现。
 
@@ -27,7 +27,7 @@
 | `DEFAULT_HITS_PER_SESSION` | 50 |
 | `DEFAULT_SESSION_HITS_CAP` | 500 |
 | `DEFAULT_KINDS` | `['user', 'assistant']`（面板默认只搜用户提问 + 助手回复） |
-| `CACHE_VERSION`（`paths.js`） | 3（与 search-core `INDEX_VERSION` 一致） |
+| `INDEX_VERSION`（`search-core.js`） | 3 |
 
 ## 生命周期
 
@@ -62,7 +62,11 @@ subagent 子会话：`search-core.isSubagentSession(meta)` 判 `parentSession` �
 
 ## 缓存
 
-加载分片和迁移旧快照时，先核对日志路径是否属于当前会话根目录。增量刷新只保留本次在该目录中发现的会话文件。即使原日志仍存在，复制缓存到另一个 Home 也不会把原 Home 的会话带入搜索结果。
+加载分片和迁移旧快照时，先核对日志路径是否属于当前会话根目录。冷启动、增量刷新和手动重建共用 `updateIndexSteps`。每次扫描按目录发现的最高版本日志更新索引。即使原日志仍存在，复制缓存到另一个 Home 也不会把原 Home 的会话带入搜索结果。
+
+读取子目录遇到 `EIO` 时，`status.error` 报告 `partial-index`。只有原路径仍位于当前会话根目录、项目和会话目录均为真实目录、日志仍为普通文件时，才沿用受影响的旧记录。未发现的文件若已删除、路径异常或被替换为符号链接，则移除旧记录。冷启动没有旧记录可用，若连根目录也无法读取，则报告 `build-failed`，不发布空缓存。
+
+手动重建会重读所有发现的日志。单个日志的 `stat` 或读取操作遇到 `EIO` 时保留旧记录和原文件时间、大小，后续刷新可检测到追加内容。重建时无法解析的损坏日志仍会跳过。缺少 `id` 的日志统一使用去掉 `session-` 前缀的目录名。
 
 `manifest.json` 保存会话文件的大小、修改时间和条目数量。`sessions/<id>.json` 保存每个会话的条目及定位元数据。正常增量刷新只写有变化的分片，再更新 manifest 和清理孤立分片。某个分片与 manifest 不一致时，从原始会话日志恢复该分片。同版本的旧 `index.v3.json` 只读，用于迁移和回退。启动时只删除版本号更低的旧快照。遇到更高版本的 manifest 或分片格式时，搜索仍使用内存索引，并保留磁盘缓存。
 
@@ -128,10 +132,8 @@ subagent 子会话：`search-core.isSubagentSession(meta)` 判 `parentSession` �
 
 ## 已知限制/风险
 
-- **id-less header**：契约要求 `sessionId` 缺失时用目录名去 `session-` 前缀。冷建/重建已支持（`_indexArtifact` 兜底）；但增量刷新走 `updateIndex`，这类文件一旦**变化**会记 `no-session-id` 失败并保留旧记录（真实语料 header 必有 id，属防御性分支）。
 - **活会话 ≤200 ms 批窗口**：索引滞后于内存事件最多一个写批窗口；`/search` 的 5 s 扫描兜底覆盖“刚发的消息”，未做 `ctx.sessions` live 叠加。
 - **缓存陈旧判据**只认 `mtimeMs+size`；同大小且 mtime 未变的原地改写不会被发现（官方日志只追加，不会发生）。
 - **单文件缓存基线（迁移前）**：thinking 文本占本机索引字符的 37%（7.08 M）。单文件缓存 25 MB，任何会话变化都会在 refresh 链里同步重写一次（≈150 ms，每 15 s 至多一次；无变化仅 1.6 ms）。当前版本使用按会话分片的缓存，历史测量值仅供对照。
-- **跨进程并发**无写锁：两个 Host 进程共用同一 `$DSH_HOME` 时缓存可能互相覆盖；单用户桌面场景可接受（索引可重建）。
 - **Electron 桌面路由可达性**依赖主进程把 `dsh-app://` 请求转发到 loopback HTTP（源码已确认）；若将来改成直接内部 dispatch，本插件路由需改用 `ctx.connection.fetch.register`。
 - **Host 运行时是 Electron 的 Node**：本机 Desktop 0.2.1-rc.3 实为 Node 24.21（不是 CLI 的 Node 26）。任何只写 Node 26 才有的 API 的行为都必须在 Electron 运行时复核；本次多帧解码问题即由此暴露。

@@ -46,7 +46,7 @@ async function until(check, message) {
   assert.fail(message);
 }
 
-function createHarness(t) {
+function createHarness(t, execArgv = []) {
   const home = makeHome(t);
   const children = [];
   const worker = createSearchWorker({
@@ -54,7 +54,7 @@ function createHarness(t) {
     forkWorker(entry, args, options) {
       assert.deepEqual(options.execArgv, []);
       assert.equal(options.env.NODE_OPTIONS, undefined);
-      const child = fork(entry, args, options);
+      const child = fork(entry, args, { ...options, execArgv });
       children.push(child);
       return child;
     },
@@ -247,6 +247,7 @@ test('requests and automatic restarts are bounded', { timeout: 10_000 }, async (
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const child = await until(() => children[attempt], 'expected worker start attempt');
     const closed = once(child, 'exit');
+    child.ref(); // The worker unrefs both handles. Keep the test alive through exit.
     child.kill('SIGKILL');
     await closed;
   }
@@ -261,6 +262,7 @@ test('disposing during restart backoff prevents a replacement child', { timeout:
   worker.start();
   await waitForIndex(worker);
   const exited = once(children[0], 'exit');
+  children[0].ref();
   children[0].kill('SIGKILL');
   await exited;
   await worker.stop();
@@ -268,24 +270,28 @@ test('disposing during restart backoff prevents a replacement child', { timeout:
   assert.equal(children.length, 1);
 });
 
-test('the child refreshes periodically without a search request', { timeout: 25_000 }, async (t) => {
-  const { home, worker } = createHarness(t);
+test('the child refreshes periodically without a search request', { timeout: 10_000 }, async (t) => {
+  // The worker owns the interval. Advance only that clock over the same ordered
+  // IPC channel, keeping real log I/O, process startup and request deadlines.
+  const clock = `
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['setInterval'] });
+    process.on('message', ({ tick }) => { if (tick) mock.timers.tick(tick); });
+  `;
+  const { home, worker, children } = createHarness(t, ['--import', `data:text/javascript,${encodeURIComponent(clock)}`]);
   writeLog(home, 'first-session', 'first text');
   worker.start();
   assert.equal((await waitForIndex(worker)).sessions, 1);
-  writeLog(home, 'second-session', 'second text');
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
+  for (const id of ['second-session', 'third-session']) {
+    writeLog(home, id, `${id} text`);
+    children[0].send({ tick: 14_999 });
+    await assert.rejects(worker.message(id, 1), { code: 'unknown-session' });
+    children[0].send({ tick: 1 });
     // /message does not trigger a stale refresh, so success requires the timer.
-    const message = await worker.message('second-session', 1).then(unpack, (error) => {
+    const message = await until(() => worker.message(id, 1).then(unpack, (error) => {
       if (error.code !== 'unknown-session') throw error;
       return null;
-    });
-    if (message) {
-      assert.equal(message.text, 'second text');
-      return;
-    }
-    await delay(250);
+    }), 'periodic refresh should index the new session');
+    assert.equal(message.text, `${id} text`);
   }
-  assert.fail('periodic refresh should index the new session');
 });
