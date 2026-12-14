@@ -768,12 +768,36 @@ DCS.startFindBar = function startFindBar(ctx) {
     return scoped.length === 0 ? flows[0] ?? null : null;
   }
 
+  // Older Chat roots expose no commit markers. A partial or stale marker must
+  // never fall back to the legacy assumption that a fresh mount is readable.
+  function historyCommit(flow, sessionId, history, renderedHistory) {
+    const { chatHistorySession, chatHistoryEpoch, chatHistoryBinding } = flow.dataset;
+    if (chatHistorySession === undefined && chatHistoryEpoch === undefined && chatHistoryBinding === undefined) return null;
+    if (!history.binding || !Number.isSafeInteger(history.epoch) || history.epoch < 0 || chatHistorySession !== sessionId
+      || chatHistoryEpoch !== String(history.epoch)
+      || flow.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') !== sessionId) return false;
+    try {
+      const assembled = ctx.uiConversation?.binding(history.binding).snapshot.getSnapshot().history;
+      if (assembled?.bindingId === undefined && chatHistoryBinding === undefined) {
+        return !renderedHistory || renderedHistory.binding === history.binding;
+      }
+      return !!chatHistoryBinding && assembled?.bindingId === chatHistoryBinding && assembled.historyEpoch === history.epoch;
+    } catch (error) {
+      // The binding may disappear between the Session read and view teardown.
+      DCS.log.debug('Conversation history binding unavailable', error);
+      return false;
+    }
+  }
+
   function activeFlow() {
     const sessionId = currentSessionId();
     const history = dcsReadSessionHistory(ctx, sessionId);
     const flow = mountedFlow(sessionId);
     const renderedHistory = flow && flowHistory.get(flow);
-    if (!history.binding || !history.snapshot) return renderedHistory ? null : flow;
+    if (!history.binding || !history.snapshot) {
+      if (!flow || renderedHistory || historyCommit(flow, sessionId, history, renderedHistory) !== null) return null;
+      return flow;
+    }
     const previous = historyDom.get(history.binding);
     const foreign = renderedHistory && !dcsSameHistory(renderedHistory, history);
     if (!previous || previous.epoch !== history.epoch || history.availability === 'unavailable' || foreign) {
@@ -787,12 +811,16 @@ DCS.startFindBar = function startFindBar(ctx) {
     }
     const record = historyDom.get(history.binding);
     if (history.availability === 'unavailable' || !flow) return null;
+    const committed = historyCommit(flow, sessionId, history, renderedHistory);
+    if (committed === false) {
+      record.blocked.add(flow);
+      return null;
+    }
     if (record.blocked.size > 0) {
-      // Core publishes the epoch independently of React. A replacement Chat
-      // root after the old root detached is observable evidence of a new mount.
-      // An in-place commit has no public history-generation marker.
+      // Only the exact committed Chat can resume in place. An unmarked
+      // replacement still has to wait for the old root to detach.
       for (const old of record.blocked) {
-        if (old.isConnected) return null;
+        if (old.isConnected && !(committed && old === flow)) return null;
       }
       if (flow.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') !== sessionId) return null;
       record.blocked.clear();
@@ -1927,7 +1955,8 @@ DCS.startFindBar = function startFindBar(ctx) {
         subtree: true,
         characterData: true,
         attributes: true,
-        attributeFilter: ['hidden', 'data-chat-anchor-key', 'data-chat-node-key', 'data-chat-reading-seq'],
+        attributeFilter: ['hidden', 'data-chat-anchor-key', 'data-chat-node-key', 'data-chat-reading-seq',
+          'data-chat-history-session', 'data-chat-history-epoch', 'data-chat-history-binding'],
       });
     } catch (error) {
       DCS.log.warn('find observer attach failed', error);
