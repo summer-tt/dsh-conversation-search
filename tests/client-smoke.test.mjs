@@ -1027,6 +1027,28 @@ for (const revoked of [{ removed: true }, { historyAvailability: 'unavailable' }
   })
 }
 
+test('a matching history marker requires the committed binding even on the first search', (t) => {
+  const { fake, client, ctx, dom } = historyFixture()
+  const append = renderTestRows(dom.document)
+  const row = append('same-key', 100, 'Current history')
+  markCommittedHistory(append.flow, 's', 1)
+  const { snapshot } = ctx.uiConversation.binding(ctx.sessions.binding('s'))
+  snapshot.publish({ ...snapshot.getSnapshot(), history: { ...snapshot.getSnapshot().history, historyEpoch: 1, bindingId: 'new' } })
+  append.flow.setAttribute('data-chat-history-binding', 'old')
+  append.flow.dataset.chatHistoryBinding = 'old'
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const bar = client.DCS.findBarApi
+  bar.openFindBar('history')
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().message, 'find.historyViewPending')
+  append.flow.setAttribute('data-chat-history-binding', 'new')
+  append.flow.dataset.chatHistoryBinding = 'new'
+  bar.openFindBar('history')
+  assert.equal(bar.getState().matches.length, 1)
+  assert.equal(bar.getState().matches[0].row, row)
+})
+
 test('replacing a binding cannot authorize the old Chat with the same session and epoch', (t) => {
   const { fake, client, ctx, dom } = historyFixture()
   const append = renderTestRows(dom.document)
