@@ -944,6 +944,107 @@ test('find bar waits for an exact DOM row even after assembly covers the indexed
   assert.deepEqual(calls, [50], 'jump finally must not top up history')
 })
 
+function markCommittedHistory(flow, sessionId, epoch) {
+  flow.setAttribute('data-chat-history-session', sessionId)
+  flow.setAttribute('data-chat-history-epoch', epoch)
+  flow.dataset.chatHistorySession = sessionId
+  flow.dataset.chatHistoryEpoch = String(epoch)
+}
+
+test('a find opened before history arrives recovers on the same committed Chat without reopening', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] })
+  const { fake, client, ctx, state, dom, mutate } = historyFixture()
+  const append = renderTestRows(dom.document)
+  const row = append('answer', 100, 'History range')
+  state({ historyAvailability: 'unavailable', openState: 'loading' })
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const bar = client.DCS.findBarApi
+  bar.openFindBar('range')
+  assert.equal(bar.getState().message, 'find.historyUnavailable')
+  state({ historyAvailability: 'confirmed', openState: 'open' })
+  t.mock.timers.tick(100)
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().message, 'find.historyViewPending')
+  markCommittedHistory(append.flow, 's', 1)
+  mutate([{ type: 'attributes', target: append.flow, attributeName: 'data-chat-history-epoch' }])
+  for (let tick = 0; tick < 30 && !bar.getState().matches.length; tick++) {
+    t.mock.timers.tick(100)
+    await nextTurn()
+  }
+  assert.equal(bar.getState().matches.length, 1)
+  assert.equal(bar.getState().matches[0].row, row)
+  assert.equal(bar.getState().message, '')
+})
+
+test('only a current authorized Chat commit restores matches after an in-place history change', (t) => {
+  const { fake, client, ctx, state, dom, highlights } = historyFixture()
+  const append = renderTestRows(dom.document)
+  const row = append('same-key', 100, 'Old history')
+  markCommittedHistory(append.flow, 's', 1)
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const bar = client.DCS.findBarApi
+  bar.openFindBar('history')
+  assert.equal(bar.getState().matches.length, 1)
+  state({ historyEpoch: 2 })
+  const assertBlocked = () => {
+    bar.openFindBar('history')
+    assert.equal(bar.getState().matches.length, 0)
+    assert.equal(highlights.has('dcs-find-match'), false)
+    assert.equal(highlights.has('dcs-find-current'), false)
+  }
+  assertBlocked()
+  markCommittedHistory(append.flow, 'another-session', 2)
+  assertBlocked()
+  markCommittedHistory(append.flow, 's', '2-stale')
+  assertBlocked()
+  row.textContent = 'Fresh history'
+  row.childNodes[0].nodeValue = row.textContent
+  markCommittedHistory(append.flow, 's', 2)
+  bar.openFindBar('Fresh history')
+  assert.equal(bar.getState().matches.length, 1)
+  assert.equal(bar.getState().matches[0].row, row)
+  assert.equal(bar.getState().message, '')
+})
+
+for (const revoked of [{ removed: true }, { historyAvailability: 'unavailable' }]) {
+  test(`a matching history marker cannot override ${Object.keys(revoked)[0]} revocation`, (t) => {
+    const { fake, client, ctx, state, dom, highlights } = historyFixture()
+    const append = renderTestRows(dom.document)
+    append('answer', 100, 'Hidden history')
+    markCommittedHistory(append.flow, 's', 1)
+    client.apply(ctx)
+    t.after(() => fake.disposeAll())
+    const bar = client.DCS.findBarApi
+    bar.openFindBar('history')
+    assert.equal(bar.getState().matches.length, 1)
+    state(revoked)
+    bar.openFindBar('history')
+    assert.equal(bar.getState().message, 'find.historyUnavailable')
+    assert.equal(bar.getState().matches.length, 0)
+    assert.equal(highlights.has('dcs-find-match'), false)
+  })
+}
+
+test('replacing a binding cannot authorize the old Chat with the same session and epoch', (t) => {
+  const { fake, client, ctx, dom } = historyFixture()
+  const append = renderTestRows(dom.document)
+  append('same-key', 100, 'Old history')
+  markCommittedHistory(append.flow, 's', 1)
+  client.apply(ctx)
+  t.after(() => fake.disposeAll())
+  const bar = client.DCS.findBarApi
+  bar.openFindBar('history')
+  assert.equal(bar.getState().matches.length, 1)
+  const binding = ctx.sessions.binding('s')
+  const replacement = { ...binding, session: { ...binding.session } }
+  ctx.sessions.binding = (id) => id === 's' ? replacement : undefined
+  bar.openFindBar('history')
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().message, 'find.historyViewPending')
+})
+
 test('cached epoch changes suppress stale highlights until the old Chat detaches', (t) => {
   const { fake, client, ctx, state, dom, highlights } = historyFixture()
   const appendRow = renderTestRows(dom.document)
