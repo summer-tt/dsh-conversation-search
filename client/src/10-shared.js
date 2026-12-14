@@ -540,7 +540,7 @@ const dcsDom = {
   /** The element that scrolls a transcript row (official conversation scrollport). */
   rowScrollPort(row) {
     if (!row) return null;
-    const marked = row.closest('[data-conversation-scroll]');
+    const marked = row.closest('[data-conversation-scroll]') ?? row.closest('[data-chat-history-region]');
     if (marked) return marked;
     let node = row.parentElement;
     while (node && node !== document.body) {
@@ -658,8 +658,25 @@ const dcsDom = {
       return { rect, port, portRect };
     };
 
-    const current = measure();
+    let current = measure();
     if (!current) return false;
+    // An expanded process group or tool body may clip the match inside the
+    // transcript. Resolve each inner scrollport, then remeasure for its parent.
+    let innerMoved = false;
+    for (let element = range?.startContainer?.parentElement ?? row?.parentElement;
+      element && element !== current.port && element !== document.body; element = element.parentElement) {
+      if (!(element.clientHeight > 0 && element.scrollHeight > element.clientHeight)) continue;
+      if (!['scroll', 'auto'].includes(getComputedStyle(element).overflowY)) continue;
+      const top = element.getBoundingClientRect().top + (element.clientTop || 0);
+      const inset = Math.min(24, element.clientHeight / 6);
+      const above = current.rect.top - top - inset;
+      const below = current.rect.bottom - top - element.clientHeight + inset;
+      if (above >= 0 && below <= 0) continue;
+      element.scrollTop += above < 0 || current.rect.height > element.clientHeight - inset * 2 ? above : below;
+      innerMoved = true;
+      current = measure();
+      if (!current) return true;
+    }
     const { rect, port, portRect } = current;
 
     /**
@@ -694,7 +711,7 @@ const dcsDom = {
     if (mode === 'auto') {
       const above = rect.top < portRect.top + topInsetFor(portRect);
       const below = rect.bottom > bottomAnchorFor(portRect);
-      if (!above && !below) return false; // fully visible: never move the reader
+      if (!above && !below) return innerMoved; // already visible in the transcript
       mode = above ? 'top' : 'bottom';
     }
 

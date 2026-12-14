@@ -180,7 +180,7 @@ query：`sessionId`、`seq`。校验某条命中是否仍存在于索引/会话�
 | `DCS.zh` / `DCS.en` | 字典；分片可 `Object.assign` 追加自己的 key（key 前缀区分） |
 | `DCS.api` | `status/search/sessionHits/message/rebuild`，参数见上；失败抛 `DcsApiError` |
 | `DCS.dom` | `flowCandidates() flowRoot() scrollRoot() rows() rowsForTurn(turn) isRendered() textNodes(root) rowOf(node) findAnchorByNeedle(needle) landRow(row) rowInPort(row) scrollRowIntoView(row) flashRow(row) conversationBox() isEditable(target) focus(el)`。`flowRoot()` 按**绘制面积**选可见会话的 transcript：GUI 会保留多个已加载会话的 view（隐藏、0 尺寸），DOM 顺序里第一个不一定是当前会话；`conversationBox()` 优先用 `[data-conversation-scroll]`（`conversation.view` slot wrapper 和 chat flow 都可能是 0 尺寸）。 |
-| `DCS.sessions` | `currentSessionId(ctx) binding(ctx,id) waitForMainView(ctx,id,{timeoutMs,signal}) loadedWindow(ctx,id) loadThrough(ctx,id,seq) open(ctx,id)` |
+| `DCS.sessions` | `currentSessionId(ctx) binding(ctx,id) waitForMainView(ctx,id,{timeoutMs,signal}) open(ctx,id)` |
 | `DCS.createStore/useStore` | 极小 store + React hook |
 | `DCS.normalizeText/collapseText/findMatches/foldCase/snippet` | 文本工具（`findMatches` 返回 `{start,length}[]`，支持 caseSensitive/wholeWord） |
 | `DCS.injectStyles()` | 注入本插件样式表（apply 已调用） |
@@ -197,17 +197,24 @@ query：`sessionId`、`seq`。校验某条命中是否仍存在于索引/会话�
 - 所有用户可见文案走 `t()`；需要新 key 时在分片内 `Object.assign(DCS.zh, {...})` / `Object.assign(DCS.en, {...})`（key 加前缀，如 `panel.x` / `find.x`）。
 - 禁止 import 任何 `@deepseek-ai/*`，禁止替换 app root，禁止向 `document.body` 追加节点。
 
-## 5. 跳转语义（requirements §4）
+## 5. 查找与定位
 
-1. 命中若 `surface === 'shadowed'`：直接提示 `t('find.notFound')`（该条已被压缩/裁剪，GUI 不再渲染其文本），不打开、不回溯。
-2. 若目标会话不是当前主视图：`DCS.sessions.open(ctx, sessionId)`，再 `await DCS.sessions.waitForMainView(ctx, sessionId)`，再等一帧让 chat flow 挂载。
-3. 若当前主面板不是会话（例如正在看侧栏搜索面板），先 `ctx.layout.selectPanel(null)` 回到会话；否则即使是同一会话的跳转也不会挂载 transcript，巡逻会超时。\n4. 打开查找条：`DCS.handlers.openFindBar(query, { caseSensitive, wholeWord })`，状态显示"正在定位"。
-4. 读 `DCS.sessions.loadedWindow(ctx, id)`：回溯目标用 `hit.anchorSeq ?? hit.seq`（log-only 的 `tool/call` 渲染在 `anchorSeq` 那条 surface 消息上）；若 `baseSeq > 目标 seq` 且 `hasMore`，调用 `DCS.sessions.loadThrough(ctx, id, 目标 seq)`；期间每 ~150ms 读一次 `baseSeq` 更新进度文案（已回溯到第 N 条）；允许用户取消（取消后不滚动、不高亮、保留原位置；后台加载继续但不再影响 UI）。
-5. 定位（巡逻-驻留模型，见下）：
-   - 先用 `hit.snippet`（去掉匹配标记）做 needle，`DCS.dom.normalizeForMatch` 归一化后两侧比对；优先 `hit.turn` 的行，其次 `DCS.dom.findAnchorByNeedle(needle)`；
-   - 每 tick（~350ms）重找 + 用 `DCS.dom.landRow` 补滚（**绝不 scrollIntoView**：宿主打开会话后会贴底/滚动恢复，一次性滚动会被覆盖）；
-   - 行在其滚动窗口内稳定驻留 ~900ms 后 `DCS.dom.flashRow(row)` 并结束；
-   - 用户手动滚动（wheel/touchstart/keydown/pointerdown）或点击取消时立即收手。
-6. 设置查找条当前命中：重新扫描文本，选中落在该行内的第一个匹配；若 DOM 中没有（渲染文本与索引文本不同），保留行高亮并在计数上显示已加载范围内的匹配。
-7. 找不到行：`DCS.toast(t('find.notFound'), 'error')`（要求 §4.2：不报错、不空白）。加载失败：`t('find.failed', {message})`。
-8. 定位总超时 8–15s；超时按"找不到"处理并收手，绝不无限循环。
+### 会话与授权
+
+- `25-history-paging.js` 从主视图的 Session binding 读取 `session.getSnapshot()` 和 `eventSource`，从 `ctx.uiConversation.binding(binding).snapshot` 读取已组装的历史窗口与 `views.get('chat')`。`removed` 或历史状态 `unavailable` 时清除结果并中止定位。`cached` 只允许查找本地已加载内容。
+- 虚拟滚动入口是当前 `[data-conversation-session]` 下的 `[data-chat-flow][data-chat-virtual="true"]`。入口上的 `data-chat-history-session`、`data-chat-history-binding`、`data-chat-history-epoch` 必须与主会话、Conversation 的 `history.bindingId` 和 Session、Conversation 双方的 `historyEpoch` 一致。标记不完整或过期时等待更新，不能据此读取其他会话或退回 DOM 匹配。
+- 独立历史窗口的 `[data-chat-history-region][data-chat-virtual="true"]` 位于同一个会话容器，使用与主视图一致的三个历史标记。该元素的 `getChatHistoryRegion()` 同步返回 `{ sessionId, bindingId, historyEpoch, chat }`。只有身份与主视图一致时才使用 `chat`。返回 `undefined` 或窗口关闭后，停止使用这部分内容。
+- 旧 Core 没有虚拟滚动标记，继续扫描已挂载行，并按序号、片段和折叠状态定位。有历史标记时仍须验证。没有历史标记的旧视图在撤权或切换历史后必须等旧根节点卸载。
+
+### 查找条
+
+- 仅在打开查找条且查询非空时扫描。`27-virtual-chat.js` 和 `30-find-bar.js` 按 `chat.order` 读取可见节点的消息、回复、思考与工具文本，跳过隐藏节点和思考签名。用节点键、分段和文本偏移标识命中，只给已经挂载的文本创建 `Range`。挂载和回收行不改变总数。
+- 查找条先扫描已打开的历史窗口，再扫描主视图。同一节点键只计算一次，优先在历史窗口定位。选中主视图独有的命中时，Core 退出历史窗口。此后可用“上一个”继续查找更早的消息。
+- 在当前范围没有更早命中时，“上一个”使用 `loadOlder()`。新 Core 在组装的节点快照上检查新增和变化的内容，旧 Core 等对应 DOM 更新。每轮最多 3 页或 2 秒，遇到最近命中即停止。未确认的页面不能推进游标。
+
+### 侧栏与定位事件
+
+1. `surface === 'shadowed'` 时提示目标已不在当前历史。其他命中先返回会话视图，必要时打开目标会话并等待它成为主视图。优先使用历史窗口中的目标节点。若未找到，按 `hit.anchorSeq ?? hit.seq` 检查主视图已加载范围，仅在目标更早且允许读取时调用 `loadThrough(seq)`。
+2. 虚拟 Chat 按序号和类型选择节点。目标行尚未挂载或位于折叠组内时，在目标所属的 `[data-chat-flow]` 或 `[data-chat-history-region]` 元素上派发冒泡的 `dsh:chat-reveal`。`detail` 包含 `key`、`sessionId`、`bindingId`、数字 `historyEpoch`、`signal` 和可选的 `groupPart`（`reasoning` 或 `response`），不携带查询词或正文。
+3. Core 负责打开外层分组、挂载目标。插件核对 `data-chat-node-key`、`data-chat-reading-seq` 和 `data-chat-anchor-key`。分开的思考行使用 `JSON.stringify([key, 'reasoning'])`，回复行使用原键。同一节点内用原始块索引区分思考段落，用 `data-chat-call-id` 区分工具子调用。仅展开目标详情，依次调整内层滚动区域和会话视口，使高亮可见。工具预览缺少全文时可定位到工具行并提示打开详情。
+4. 切换会话、替换 binding、历史代次变化、撤权、取消或关闭查找条时中止待处理的定位。已经发出的历史加载可能在后台完成，迟到的结果不能重新滚动或高亮。

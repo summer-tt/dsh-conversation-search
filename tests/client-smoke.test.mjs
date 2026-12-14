@@ -322,6 +322,7 @@ function loadBundle({ fastJump = false } = {}) {
   const windowListeners = new Map()
   const mutationListeners = new Set()
   const window = {
+    CustomEvent,
     __ModuleLoader__: {
       load(definition) {
         captured = definition
@@ -342,7 +343,7 @@ function loadBundle({ fastJump = false } = {}) {
     requestAnimationFrame: (callback) => setTimeout(callback, 0),
     cancelAnimationFrame: (id) => clearTimeout(id),
     scrollTo() {},
-    getComputedStyle: () => ({ overflowY: 'visible' }),
+    getComputedStyle: (node) => ({ overflowY: node?.style?.overflowY ?? 'visible' }),
   }
   const highlights = new Map()
   class Highlight {
@@ -398,6 +399,7 @@ function loadBundle({ fastJump = false } = {}) {
     URL,
     URLSearchParams,
     DOMException,
+    CustomEvent,
     performance,
     queueMicrotask,
     setTimeout,
@@ -652,7 +654,7 @@ function historyFixture(options) {
     return { snapshot: conversation }
   } }
   const assemble = (firstSeq, reconciliation = conversation.getSnapshot().history.reconciliation) => {
-    conversation.publish({ history: { firstSeq, reconciliation }, views })
+    conversation.publish({ history: { ...conversation.getSnapshot().history, firstSeq, reconciliation }, views })
   }
   function replaceWindow(firstSeq, reconciliation) {
     const entries = [durable(firstSeq), durable(150)]
@@ -1273,6 +1275,12 @@ function findBarControls(fixture, t) {
     collect(overlay({}))
     return controls
   }
+  const typeQuery = (value) => {
+    const field = controls().find((control) => control.type === 'input').props
+    field.ref(input)
+    input.value = value
+    field.onChange({ target: input })
+  }
   const key = (shiftKey) => {
     controls().find((control) => control.type === 'input').props.ref(input)
     for (const handler of windowListeners.get('keydown')) handler({ key: 'Enter', shiftKey, target: input, preventDefault() {} })
@@ -1283,7 +1291,7 @@ function findBarControls(fixture, t) {
     assert.equal(control.disabled, false)
     control.onClick()
   }
-  return { bar, key, previous: () => click(0), next: () => click(1), nextDisabled: () => button(1).disabled }
+  return { bar, key, typeQuery, previous: () => click(0), next: () => click(1), nextDisabled: () => button(1).disabled }
 }
 
 async function waitForFind(predicate, timeout = 3000) {
@@ -1293,6 +1301,581 @@ async function waitForFind(predicate, timeout = 3000) {
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
 }
+
+// A virtual Chat publishes its entire authorized snapshot but mounts only the
+// viewport. The tests decide when the requested row actually commits to the DOM.
+function virtualChat(t) {
+  const fixture = historyFixture({ fastJump: true })
+  const { ctx, dom, chat, setNode, mutate, highlights } = fixture
+  const append = renderTestRows(dom.document)
+  const { flow } = append
+  const { snapshot } = ctx.uiConversation.binding(ctx.sessions.binding('s'))
+  const { history, views } = snapshot.getSnapshot()
+  const groupSnapshots = new Map()
+  let groups = []
+  views.grouped = () => ({ entries: groups, groupSource: (key) => ({ getSnapshot: () => groupSnapshots.get(key) }) })
+  snapshot.publish({ history: { ...history, bindingId: 'binding-s', historyEpoch: 1 }, views })
+  markCommittedHistory(flow, 's', 1)
+  Object.assign(flow.dataset, { chatFlow: '', chatVirtual: 'true', chatHistoryBinding: 'binding-s' })
+  flow.setAttribute('data-chat-flow', '')
+  flow.setAttribute('data-chat-virtual', 'true')
+  flow.setAttribute('data-chat-history-binding', 'binding-s')
+  const requests = []
+  flow.dispatchEvent = (event) => {
+    if (event.type === 'dsh:chat-reveal') requests.push(event)
+    return true
+  }
+  function add(key, seq, kind, data) {
+    setNode(key, seq, undefined, { kind, data, readingSeq: seq, visibility: 'visible', target: 'chat' })
+    chat.order = [...chat.order].sort((a, b) => chat.nodes.get(a).anchorSeq - chat.nodes.get(b).anchorSeq)
+    const entries = []
+    if (kind === 'tool-call' || (kind === 'assistant-step' && data.blocks.some((block) => block.kind === 'reasoning'))) {
+      const groupPart = kind === 'assistant-step' ? 'reasoning' : undefined
+      const groupKey = JSON.stringify(['process', key, groupPart])
+      const members = [{ kind: 'node', key, groupPart }]
+      groupSnapshots.set(groupKey, { key: groupKey, members, data: { closed: true, turn: chat.nodes.get(key).location.turn.turn } })
+      entries.push({ kind: 'group', key: groupKey })
+    }
+    if (kind !== 'tool-call') entries.push(kind === 'assistant-step' ? { kind: 'node', key, groupPart: 'response' } : { kind: 'node', key })
+    groups = seq < 100 ? [...entries, ...groups] : [...groups, ...entries]
+  }
+  const user = (key, seq, text) => add(key, seq, 'user', { kind: 'user', seq, content: [{ type: 'text', text }] })
+  const answer = (key, seq, text, reasoning) => add(key, seq, 'assistant-step', {
+    status: 'settled', blocks: [...(reasoning ? [{ kind: 'reasoning', text: reasoning }] : []), { kind: 'text', text }],
+  })
+  function mount(key, text, part) {
+    const node = chat.nodes.get(key)
+    const row = append(key, node.readingSeq, text)
+    row.dataset.chatTurn = String(node.location.turn.turn)
+    row.dataset.chatFlowKind = node.kind
+    if (part) row.dataset.chatGroupPart = part
+    if (part === 'reasoning') row.dataset.chatAnchorKey = JSON.stringify([key, part])
+    mutate([{ type: 'childList', target: flow, addedNodes: [row], removedNodes: [] }])
+    return row
+  }
+  function assertReveal(key, part) {
+    const event = requests.at(-1)
+    assert.ok(event, `expected dsh:chat-reveal for ${key}`)
+    assert.equal(event.bubbles, true)
+    const { sessionId, bindingId, historyEpoch } = event.detail
+    assert.deepEqual([sessionId, bindingId, historyEpoch, event.detail.key], ['s', 'binding-s', 1, key])
+    if (part) assert.equal(event.detail.groupPart, part)
+  }
+  const current = () => highlights.get('dcs-find-current')?.ranges[0]
+  return { ...fixture, ...findBarControls(fixture, t), flow, add, user, answer, mount, requests, assertReveal, current }
+}
+
+function withHistoryRegion(t) {
+  const fixture = virtualChat(t)
+  const { dom: { document }, user, flow, chat, mutate } = fixture
+  user('shared', 100, 'overlap needle')
+  user('live', 120, 'live needle')
+  const old = { ...chat.nodes.get('shared'), key: 'old', anchorSeq: 70, readingSeq: 70,
+    data: { kind: 'user', seq: 70, content: [{ type: 'text', text: 'historic needle' }] } }
+  const nodes = new Map([['old', old], ['shared', chat.nodes.get('shared')]])
+  const snapshot = { sessionId: 's', bindingId: 'binding-s', historyEpoch: 1, chat: { order: [...nodes.keys()], nodes } }
+  const append = renderTestRows(document)
+  const region = append.flow
+  markCommittedHistory(region, 's', 1)
+  Object.assign(region.dataset, { chatHistoryRegion: '', chatVirtual: 'true', chatHistoryBinding: 'binding-s' })
+  region.setAttribute('data-chat-history-region', '')
+  region.setAttribute('data-chat-virtual', 'true')
+  region.setAttribute('data-chat-history-binding', 'binding-s')
+  region.getChatHistoryRegion = () => snapshot
+  region.getClientRects = () => [region.getBoundingClientRect()]
+  const regionRequests = []
+  region.dispatchEvent = (event) => {
+    if (event.type === 'dsh:chat-reveal') regionRequests.push(event)
+    return true
+  }
+  const owner = flow.closest('[data-conversation-session]')
+  const hidden = document.createElement('div')
+  hidden.setAttribute('hidden', '')
+  owner.append(region, hidden)
+  hidden.appendChild(flow)
+  hidden.previousElementSibling = region
+  region.nextElementSibling = hidden
+  const closest = flow.closest
+  region.closest = (selector) => selector === '[data-chat-history-region]' ? region : closest(selector)
+  flow.closest = (selector) => selector === '[hidden]' && hidden.hasAttribute('hidden') ? hidden : closest(selector)
+  document.querySelectorAll = (selector) => {
+    const elements = []
+    if (selector.includes('[data-chat-history-region]') && region.isConnected) elements.push(region)
+    if (selector.includes('[data-chat-flow]')) elements.push(flow)
+    return elements
+  }
+  const mountRegion = (key) => {
+    const node = nodes.get(key)
+    const row = append(key, node.readingSeq, node.data.content[0].text)
+    row.dataset.chatFlowKind = 'user'
+    row.parentElement = region
+    mutate([{ type: 'childList', target: region, addedNodes: [row], removedNodes: [] }])
+    return row
+  }
+  function leaveRegion() {
+    hidden.removeAttribute('hidden')
+    hidden.previousElementSibling = null
+    region.remove()
+    mutate([{ type: 'childList', target: owner, addedNodes: [], removedNodes: [region] }])
+  }
+  return { ...fixture, region, snapshot, regionRequests, mountRegion, leaveRegion }
+}
+
+test('virtual history region precedes live results, owns overlapping keys and is forgotten on exit', async (t) => {
+  const { bar, requests, regionRequests, mountRegion, leaveRegion, mount, current, next, assertReveal } = withHistoryRegion(t)
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 3, 'historic, overlap and live should each count once')
+  assert.equal(requests.length, 0)
+  const first = regionRequests[0]
+  assert.ok(first?.bubbles)
+  const { sessionId, bindingId, historyEpoch, key } = first.detail
+  assert.deepEqual([sessionId, bindingId, historyEpoch, key], ['s', 'binding-s', 1, 'old'])
+  const old = mountRegion('old')
+  await waitForFind(() => current()?.startContainer.parentElement === old)
+  next()
+  await waitForFind(() => regionRequests.at(-1)?.detail.key === 'shared')
+  assert.equal(requests.length, 0, 'shared key should stay in the visible region')
+  const shared = mountRegion('shared')
+  await waitForFind(() => current()?.startContainer.parentElement === shared)
+  next()
+  await waitForFind(() => requests.length > 0)
+  assertReveal('live')
+  leaveRegion()
+  const live = mount('live', 'live needle')
+  await waitForFind(() => current()?.startContainer.parentElement === live && bar.getState().matches.length === 2)
+  assert.equal(bar.getState().currentIndex, 1)
+})
+
+test('virtual history region Previous skips a later live hit while paging past the selected sequence', async (t) => {
+  const { bar, session, user, publishPage, previous, requests, regionRequests, mountRegion, current } = withHistoryRegion(t)
+  let pulls = 0
+  session.loadOlder = () => {
+    pulls++
+    if (pulls === 1) {
+      user('later', 80, 'later needle')
+      publishPage(80)
+    } else if (pulls === 2) {
+      user('earlier', 60, 'earlier needle')
+      publishPage(60, false)
+    } else assert.fail('paged past the earlier match')
+  }
+  bar.openFindBar('needle')
+  await waitForFind(() => regionRequests.at(-1)?.detail.key === 'old')
+  const selected = mountRegion('old') // seq 70
+  await waitForFind(() => current()?.startContainer.parentElement === selected)
+  previous()
+  await waitForFind(() => requests.length || ['find.earlierReopen', 'find.earlierContinue'].includes(bar.getState().earlierStatus))
+  assert.equal(pulls, 2, `expected both pages, got ${bar.getState().earlierStatus}`)
+  assert.deepEqual(requests.map(({ detail }) => detail.key), ['earlier'], 'only seq 60 precedes the selected seq 70')
+})
+
+test('virtual history region handles a sidebar hit outside the live window without loading through it', async (t) => {
+  const { session, bar, requests, regionRequests, mountRegion, current } = withHistoryRegion(t)
+  const loads = []
+  session.loadThrough = (seq) => { loads.push(seq) }
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 70, turn: 1, kind: 'user',
+    query: 'needle', snippet: 'historic needle', matchStart: 9, matchLength: 6 })
+  await waitForFind(() => loads.length || regionRequests.length || bar.getState().status !== 'jumping')
+  assert.deepEqual(loads, [], 'the authorized region already covers seq 70')
+  assert.equal(requests.length, 0, 'live flow must not receive this jump')
+  assert.equal(regionRequests[0]?.detail.key, 'old')
+  assert.equal(bar.getState().status, 'jumping')
+  const target = mountRegion('old')
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(current()?.startContainer.parentElement, target)
+  assert.equal(current().startOffset, 9)
+  assert.deepEqual(loads, [])
+  assert.equal(requests.length, 0)
+})
+
+test('virtual history region stops supplying matches when the getter loses authorization', async (t) => {
+  const { bar, region, regionRequests, mountRegion, current } = withHistoryRegion(t)
+  bar.openFindBar('historic')
+  await nextTurn()
+  assert.equal(regionRequests.at(-1)?.detail.key, 'old')
+  region.getChatHistoryRegion = () => undefined
+  mountRegion('old')
+  bar.openFindBar('historic')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(current(), undefined)
+  assert.equal(regionRequests.length, 1)
+})
+
+test('virtual Ctrl+F input can reveal its only offscreen match by Enter', async (t) => {
+  const { bar, user, answer, mount, windowListeners, typeQuery, key, requests, assertReveal, current } = virtualChat(t)
+  user('offscreen', 100, 'only needle')
+  answer('tail', 120, 'visible text')
+  mount('tail', 'visible text', 'response')
+  for (const handler of windowListeners.get('keydown')) handler({ key: 'f', ctrlKey: true, preventDefault() {} })
+  assert.equal(bar.getState().open, true)
+  assert.equal(bar.getState().query, '')
+  typeQuery('needle')
+  await waitForFind(() => bar.getState().matches.length === 1)
+  if (!requests.length) key(false)
+  await nextTurn()
+  assertReveal('offscreen')
+  const target = mount('offscreen', 'only needle')
+  await waitForFind(() => current()?.startContainer.parentElement === target)
+  assert.equal(current().startOffset, 5)
+  assert.equal(bar.getState().currentIndex, 0)
+})
+
+test('virtual Previous immediately after a sidebar landing loads the preceding page', async (t) => {
+  const { bar, user, mount, previous, session, publishPage, requests, assertReveal, current } = virtualChat(t)
+  user('target', 100, 'selected needle')
+  const selected = mount('target', 'selected needle')
+  let pulls = 0
+  session.loadOlder = () => {
+    pulls++
+    user('older', 80, 'earlier needle')
+    publishPage(80, false)
+  }
+  await bar.jumpToHit({ sessionId: 's', seq: 100, turn: 2, kind: 'user',
+    query: 'needle', snippet: 'selected needle', matchStart: 9, matchLength: 6 })
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().currentIndex, 0)
+  assert.equal(current()?.startContainer.parentElement, selected)
+  assert.equal(pulls, 0)
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.earlierReopen'
+    || requests.some(({ detail }) => detail.key === 'older'))
+  assert.notEqual(bar.getState().earlierStatus, 'find.earlierReopen', 'landing should establish the checked window')
+  assert.equal(pulls, 1)
+  assertReveal('older')
+  const older = mount('older', 'earlier needle')
+  await waitForFind(() => current()?.startContainer.parentElement === older)
+  assert.equal(bar.getState().matches.length, 2)
+  assert.equal(bar.getState().currentIndex, 0)
+  assert.equal(pulls, 1)
+})
+
+test('virtual find counts offscreen body occurrences once and navigates to the requested text range', async (t) => {
+  const { bar, user, answer, mount, assertReveal, current, next, previous } = virtualChat(t)
+  user('question', 100, 'visible needle')
+  answer('answer', 120, 'first needle and second needle')
+  const visible = mount('question', 'visible needle')
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 3, 'one mounted match and both unmounted occurrences')
+  assert.equal(current()?.startContainer.parentElement, visible)
+  next()
+  await nextTurn()
+  assertReveal('answer', 'response')
+  assert.equal(current(), undefined, 'the previous range must not stand in for an unmounted result')
+  const target = mount('answer', 'first needle and second needle', 'response')
+  await waitForFind(() => current()?.startContainer.parentElement === target)
+  assert.equal(current().startOffset, 6)
+  assert.equal(bar.getState().matches.length, 3)
+  next()
+  await waitForFind(() => current()?.startOffset === 24)
+  previous()
+  await waitForFind(() => current()?.startOffset === 6)
+  assert.equal(current().startContainer.parentElement, target)
+})
+
+test('virtual find reveals a folded reasoning fragment even when its response has the same key and query', async (t) => {
+  const { bar, answer, mount, current, assertReveal, next } = virtualChat(t)
+  answer('step', 120, 'response needle', 'details needle')
+  const response = mount('step', 'response needle', 'response')
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 2, 'reasoning and response are distinct occurrences')
+  assertReveal('step', 'reasoning')
+  assert.equal(current(), undefined)
+  const details = mount('step', 'details needle', 'reasoning')
+  await waitForFind(() => current()?.startContainer.parentElement === details)
+  assert.equal(bar.getState().currentIndex, 0)
+  next()
+  await waitForFind(() => current()?.startContainer.parentElement === response)
+  assert.equal(bar.getState().currentIndex, 1)
+})
+
+test('virtual inline reasoning opens its disclosure and keeps an identical reply independently selectable', async (t) => {
+  const fixture = virtualChat(t)
+  const { bar, answer, mount, current, next } = fixture
+  const text = 'identical needle'
+  answer('step', 120, text, text)
+  const row = mount('step', text)
+  const reply = row.childNodes[0]
+  const { clicks, details } = detailButtons(fixture, row, 'think', [{ id: 'inline', text }])
+  bar.openFindBar('needle')
+  await waitForFind(() => current()?.startContainer === details[0].node)
+  assert.deepEqual(clicks, ['inline'])
+  assert.equal(bar.getState().matches.length, 2)
+  next()
+  await waitForFind(() => current()?.startContainer === reply)
+  assert.deepEqual(clicks, ['inline'])
+  await bar.jumpToHit({ sessionId: 's', seq: 120, turn: 2, kind: 'assistant',
+    query: 'needle', snippet: text, matchStart: 10, matchLength: 6 })
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().currentIndex, 1, 'an assistant hit must select the reply, even in an unsplit row')
+  assert.equal(current()?.startContainer, reply)
+})
+
+// Keep the row's flat text-node list for the fixture's TreeWalker, and model
+// each separate disclosure so a click on a sibling cannot reveal the target.
+function detailButtons(fixture, row, type, items) {
+  const { dom: { document }, mutate } = fixture
+  const clicks = []
+  const details = items.map(({ id, text }) => {
+    const owner = document.createElement('div')
+    const button = document.createElement('button')
+    const node = document.createTextNode(text)
+    node.parentElement = owner
+    owner.parentElement = row
+    button.parentElement = owner
+    const thinking = type === 'think'
+    if (thinking) {
+      owner.setAttribute('data-variant', 'think')
+      owner.dataset.variant = 'think'
+      button.setAttribute('data-disclosure-row', '')
+    } else {
+      owner.setAttribute('data-chat-call-id', id)
+      owner.dataset.chatCallId = id
+      button.setAttribute('data-sample', 'bash')
+      button.dataset.sample = 'bash'
+    }
+    button.setAttribute('aria-expanded', 'false')
+    button.getClientRects = () => [{}]
+    owner.getClientRects = () => [{}]
+    const matches = (selector) => thinking ? selector.includes('data-variant') : selector.includes('data-chat-call-id')
+    owner.closest = (selector) => matches(selector) ? owner : row.closest(selector)
+    button.closest = (selector) => owner.closest(selector)
+    owner.contains = (element) => element === button || element === node
+    button.click = () => {
+      clicks.push(id)
+      button.setAttribute('aria-expanded', 'true')
+      owner.childNodes.push(node)
+      row.childNodes = [...details.filter((item) => clicks.includes(item.id)).map((item) => item.node), ...initial]
+      mutate([{ type: 'childList', target: owner, addedNodes: [node], removedNodes: [] }])
+    }
+    return { owner, button, node, id }
+  })
+  const initial = row.childNodes.filter((node) => node.nodeValue)
+  const select = (root, children) => {
+    root.querySelectorAll = (selector) => {
+      if (selector.includes('data-sample') || (type === 'think' && selector.includes('data-disclosure-row'))) {
+        return children.map(({ button }) => button).filter((button) => !selector.includes('aria-expanded="false"')
+          || button.getAttribute('aria-expanded') === 'false')
+      }
+      if (type === 'think' && selector.includes('data-variant')) return children.map(({ owner }) => owner)
+      if (type === 'bash' && selector.includes('data-chat-call-id')) {
+        const id = selector.match(/data-chat-call-id="([^"]+)"/)?.[1]
+        return children.filter((item) => !id || item.id === id).map(({ owner }) => owner)
+      }
+      return []
+    }
+    root.querySelector = (selector) => root.querySelectorAll(selector)[0] ?? null
+  }
+  select(row, details)
+  for (const item of details) select(item.owner, [item])
+  if (type === 'bash') {
+    for (const item of details.slice(1)) item.owner.parentElement = details[0].owner
+    select(details[0].owner, details)
+  }
+  return { clicks, details }
+}
+
+function multipleReasons(t) {
+  const fixture = virtualChat(t)
+  const { add, mount } = fixture
+  const items = [{ id: 'one', text: 'first needle' }, { id: 'two', text: 'second needle' }, { id: 'other', text: 'unrelated' }]
+  add('step', 120, 'assistant-step', { status: 'settled', blocks: [
+    ...items.map(({ text }) => ({ kind: 'reasoning', text })), { kind: 'text', text: 'reply' },
+  ] })
+  const row = mount('step', '', 'reasoning')
+  return { ...fixture, ...detailButtons(fixture, row, 'think', items) }
+}
+
+test('virtual multiple reasoning blocks select only the sidebar snippet from the second block', async (t) => {
+  const { bar, current, clicks, details } = multipleReasons(t)
+  await bar.jumpToHit({ sessionId: 's', seq: 120, turn: 2, kind: 'thinking',
+    query: 'needle', snippet: 'second needle', matchStart: 7, matchLength: 6 })
+  assert.deepEqual(clicks, ['two'])
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().currentIndex, 1)
+  assert.equal(current()?.startContainer, details[1].node)
+})
+
+test('virtual multiple reasoning blocks open only the requested detail on Next', async (t) => {
+  const { bar, current, next, clicks, details } = multipleReasons(t)
+  bar.openFindBar('needle')
+  await waitForFind(() => current()?.startContainer === details[0].node)
+  assert.equal(bar.getState().matches.length, 2)
+  assert.deepEqual(clicks, ['one'])
+  next()
+  await nextTurn()
+  assert.deepEqual(clicks, ['one', 'two'], 'Next must open the second reasoning block only')
+  await waitForFind(() => current()?.startContainer === details[1].node)
+  assert.equal(bar.getState().currentIndex, 1)
+  assert.deepEqual(clicks, ['one', 'two'])
+})
+
+function nestedBashCalls(t) {
+  const fixture = virtualChat(t)
+  const { add, mount } = fixture
+  const items = [{ id: 'parent', text: 'parent body' }, { id: 'sibling', text: 'sibling body' }, { id: 'target', text: 'output needle' }]
+  const calls = items.map(({ id, text }, index) => ({
+    kind: 'tool-result', callId: id, seq: 125 + index, name: 'bash', args: {},
+    content: [{ type: 'text', text }], subCalls: [],
+  }))
+  calls[0].subCalls = calls.slice(1)
+  add('tool', 120, 'tool-call', { root: calls[0] })
+  const row = mount('tool', 'Bash parent Bash sibling Bash target')
+  return { ...fixture, ...detailButtons(fixture, row, 'bash', items) }
+}
+
+test('virtual Bash sidebar jump selects the result by child sequence under the root anchor', async (t) => {
+  const { bar, current, clicks, details } = nestedBashCalls(t)
+  await bar.jumpToHit({ sessionId: 's', seq: 127, anchorSeq: 120, turn: 2, kind: 'tool',
+    query: 'needle', snippet: 'output needle', matchStart: 7, matchLength: 6 })
+  assert.deepEqual(clicks, ['target'])
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(current()?.startContainer, details[2].node)
+})
+
+test('virtual Bash result expands its own call when only the headers are mounted', async (t) => {
+  const { bar, current, clicks, details } = nestedBashCalls(t)
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 1)
+  assert.deepEqual(clicks, ['target'], 'expand the matching Bash call, never its parent or sibling')
+  await waitForFind(() => current()?.startContainer === details[2].node)
+  assert.equal(current().startOffset, 7)
+  assert.deepEqual(clicks, ['target'])
+})
+
+test('virtual clipped match scrolls the inner group into view before moving the transcript', async (t) => {
+  const { dom: { document }, bar, answer, mount, current, flow } = virtualChat(t)
+  answer('step', 120, 'visible reply', 'clipped needle')
+  const row = mount('step', 'clipped needle', 'reasoning')
+  const rect = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 300, width: 300 })
+  function scroller(top, height, scrollHeight) {
+    const element = document.createElement('div')
+    element.style.overflowY = 'auto'
+    element.scrollHeight = scrollHeight
+    Object.defineProperties(element, { scrollTop: { value: 0, writable: true }, clientHeight: { value: height } })
+    element.scrollTo = ({ top }) => { element.scrollTop = top }
+    element.getBoundingClientRect = () => rect(top, height)
+    return element
+  }
+  const outer = scroller(0, 900, 2000)
+  outer.setAttribute('data-conversation-scroll', '')
+  const inner = scroller(100, 150, 600)
+  flow.parentElement = outer
+  inner.parentElement = flow
+  row.parentElement = inner
+  const closest = row.closest
+  row.closest = (selector) => selector === '[data-conversation-scroll]' ? outer : closest(selector)
+  const range = document.createRange
+  row.getBoundingClientRect = () => rect(450 - inner.scrollTop - outer.scrollTop, 20)
+  document.createRange = () => ({ ...range(), getBoundingClientRect: row.getBoundingClientRect,
+    getClientRects: () => [row.getBoundingClientRect()] })
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(current()?.startContainer.parentElement, row)
+  const hit = current().getBoundingClientRect()
+  const viewport = inner.getBoundingClientRect()
+  assert.ok(hit.top >= viewport.top && hit.bottom <= viewport.bottom,
+    `match [${hit.top}, ${hit.bottom}] clipped by group [${viewport.top}, ${viewport.bottom}]`)
+  assert.equal(outer.scrollTop, 0, 'group is already visible within the transcript')
+})
+
+test('virtual find reveals folded tool output while excluding hidden nodes from the count', async (t) => {
+  const { bar, setNode, add, user, mount, assertReveal, current } = virtualChat(t)
+  setNode('hidden', 100, undefined, { kind: 'user', visibility: 'hidden', data: { content: [{ type: 'text', text: 'hidden needle' }] } })
+  add('tool', 114, 'tool-call', { root: {
+    kind: 'tool-result', seq: 115, callId: 'read-result', name: 'read', args: {}, subCalls: [],
+    content: [{ type: 'text', text: 'tool output needle' }],
+  } })
+  user('tail', 140, 'visible question')
+  mount('tail', 'visible question')
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(bar.getState().matches.length, 1, 'only the folded tool output is searchable')
+  assertReveal('tool')
+  const output = mount('tool', 'tool output needle')
+  await waitForFind(() => current()?.startContainer.parentElement === output)
+  assert.equal(current().startOffset, 12)
+})
+
+test('virtual Previous skips an unmounted nonmatch page and reveals the nearest older user message', async (t) => {
+  const { session, user, mount, bar, previous, publishPage, requests, assertReveal, current } = virtualChat(t)
+  user('tail', 100, 'latest needle')
+  mount('tail', 'latest needle')
+  let pulls = 0
+  session.loadOlder = () => {
+    pulls++
+    if (pulls === 1) {
+      user('middle', 90, 'no match here')
+      publishPage(90)
+    } else if (pulls === 2) {
+      user('near', 70, 'near needle')
+      user('far', 60, 'far needle')
+      publishPage(60)
+    } else assert.fail('paged past the nearest hit')
+  }
+  bar.openFindBar('needle')
+  await nextTurn()
+  assert.equal(pulls, 0)
+  previous()
+  await waitForFind(() => requests.some(({ detail }) => detail.key === 'near')
+    || (pulls > 0 && bar.getState().earlierStatus && bar.getState().earlierStatus !== 'find.earlierSearching'))
+  assert.equal(pulls, 2, 'the nonmatching page must not wait for a DOM mount')
+  assertReveal('near')
+  const near = mount('near', 'near needle')
+  await waitForFind(() => current()?.startContainer.parentElement === near)
+  assert.equal(bar.getState().matches.length, 3)
+  assert.equal(bar.getState().currentIndex, 1)
+  assert.equal(pulls, 2)
+})
+
+test('virtual sidebar jump loads the exact older sequence and waits for folded details before landing', async (t) => {
+  const { bar, session, answer, mount, publishPage, requests, assertReveal, current } = virtualChat(t)
+  answer('other', 120, 'other needle')
+  mount('other', 'other needle', 'response')
+  const loads = []
+  session.loadThrough = (seq) => {
+    loads.push(seq)
+    answer('older', 50, 'reply needle', 'precise needle in details')
+    publishPage(50)
+    mount('older', 'reply needle', 'response')
+  }
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 50, turn: 1, kind: 'thinking',
+    query: 'needle', snippet: 'precise needle in details', matchStart: 8, matchLength: 6 })
+  await waitForFind(() => requests.length > 0 || bar.getState().status !== 'jumping')
+  assert.deepEqual(loads, [50])
+  assertReveal('older', 'reasoning')
+  assert.equal(bar.getState().status, 'jumping')
+  const details = mount('older', 'precise needle in details', 'reasoning')
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(current()?.startContainer.parentElement, details)
+  assert.deepEqual(loads, [50])
+})
+
+test('virtual find discards pending matches on revocation even when the requested row mounts late', async (t) => {
+  const { user, bar, state, mount, requests, assertReveal, highlights } = virtualChat(t)
+  user('offscreen', 100, 'private needle')
+  user('tail', 140, 'visible tail')
+  mount('tail', 'visible tail')
+  bar.openFindBar('needle')
+  await nextTurn()
+  assertReveal('offscreen')
+  const count = requests.length
+  state({ historyAvailability: 'unavailable' })
+  mount('offscreen', 'private needle')
+  await waitForFind(() => bar.getState().message === 'find.historyUnavailable')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(bar.getState().matches.length, 0)
+  assert.equal(bar.getState().currentIndex, -1)
+  assert.equal(highlights.has('dcs-find-match'), false)
+  assert.equal(highlights.has('dcs-find-current'), false)
+  assert.equal(requests.length, count)
+})
 
 test('Previous scans successive new pages and selects the nearest delayed match in DOM order', async (t) => {
   const fixture = historyFixture()

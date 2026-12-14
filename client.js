@@ -548,7 +548,7 @@ const dcsDom = {
   /** The element that scrolls a transcript row (official conversation scrollport). */
   rowScrollPort(row) {
     if (!row) return null;
-    const marked = row.closest('[data-conversation-scroll]');
+    const marked = row.closest('[data-conversation-scroll]') ?? row.closest('[data-chat-history-region]');
     if (marked) return marked;
     let node = row.parentElement;
     while (node && node !== document.body) {
@@ -666,8 +666,25 @@ const dcsDom = {
       return { rect, port, portRect };
     };
 
-    const current = measure();
+    let current = measure();
     if (!current) return false;
+    // An expanded process group or tool body may clip the match inside the
+    // transcript. Resolve each inner scrollport, then remeasure for its parent.
+    let innerMoved = false;
+    for (let element = range?.startContainer?.parentElement ?? row?.parentElement;
+      element && element !== current.port && element !== document.body; element = element.parentElement) {
+      if (!(element.clientHeight > 0 && element.scrollHeight > element.clientHeight)) continue;
+      if (!['scroll', 'auto'].includes(getComputedStyle(element).overflowY)) continue;
+      const top = element.getBoundingClientRect().top + (element.clientTop || 0);
+      const inset = Math.min(24, element.clientHeight / 6);
+      const above = current.rect.top - top - inset;
+      const below = current.rect.bottom - top - element.clientHeight + inset;
+      if (above >= 0 && below <= 0) continue;
+      element.scrollTop += above < 0 || current.rect.height > element.clientHeight - inset * 2 ? above : below;
+      innerMoved = true;
+      current = measure();
+      if (!current) return true;
+    }
     const { rect, port, portRect } = current;
 
     /**
@@ -702,7 +719,7 @@ const dcsDom = {
     if (mode === 'auto') {
       const above = rect.top < portRect.top + topInsetFor(portRect);
       const below = rect.bottom > bottomAnchorFor(portRect);
-      if (!above && !below) return false; // fully visible: never move the reader
+      if (!above && !below) return innerMoved; // already visible in the transcript
       mode = above ? 'top' : 'bottom';
     }
 
@@ -2836,6 +2853,136 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
   return { searchEarlier, cancel };
 }
 
+    /* ===== client/src/27-virtual-chat.js ===== */
+/* The Chat view owns ordering and visibility. Never traverse raw Session events
+ * for text or ask React to mount a page to find out whether it matches. */
+function dcsVirtualFlow(flow) {
+  return flow?.dataset.chatVirtual === 'true';
+}
+
+// A detached history window has its own assembler. Only the current live
+// commit authorizes it, and the getter may revoke it without replacing the DOM.
+function dcsChatRegion(flow) {
+  if (!dcsVirtualFlow(flow)) return null;
+  const { chatHistorySession: sessionId, chatHistoryBinding: bindingId, chatHistoryEpoch: epoch } = flow.dataset;
+  for (const root of document.querySelectorAll('[data-chat-history-region]')) {
+    if (!dcsVirtualFlow(root) || !root.isConnected || root.closest('[hidden]')
+      || root.closest('[data-conversation-session]') !== flow.closest('[data-conversation-session]')
+      || root.dataset.chatHistorySession !== sessionId || root.dataset.chatHistoryBinding !== bindingId
+      || root.dataset.chatHistoryEpoch !== epoch) continue;
+    const snapshot = root.getChatHistoryRegion?.();
+    if (snapshot?.sessionId === sessionId && snapshot.bindingId === bindingId && snapshot.historyEpoch === Number(epoch)
+      && snapshot.chat?.order && snapshot.chat.nodes?.get) return { root, chat: snapshot.chat };
+  }
+  return null;
+}
+
+function dcsReasoningBody(text) {
+  // Mirror Chat's display rule, including an incomplete streaming signature.
+  if ('<signature>'.startsWith(text)) return '';
+  if (!text.startsWith('<signature>')) return text;
+  const end = text.indexOf('</signature>');
+  return end < 0 ? '' : text.slice(end + '</signature>'.length);
+}
+
+function* dcsToolBlocks(root) {
+  if (!root) return;
+  yield root;
+  for (const child of root.subCalls ?? []) yield* dcsToolBlocks(child);
+}
+
+function* dcsChatParts(node, markdown) {
+  const data = node.data;
+  const textBlocks = (content) => (content ?? []).filter((block) => block.type === 'text').map((block) => block.text);
+  if (node.kind === 'assistant-step') {
+    const reply = [];
+    let reasoningIndex = 0;
+    for (const [blockIndex, block] of (data.blocks ?? []).entries()) {
+      if (block.kind === 'text') reply.push(markdown(block.text));
+      if (block.kind !== 'reasoning') continue;
+      const text = dcsReasoningBody(block.text);
+      if (!text.trim()) continue;
+      yield { groupPart: 'reasoning', blockIndex, reasoningIndex: reasoningIndex++, blocks: [markdown(text)] };
+    }
+    if (reply.length) yield { groupPart: 'response', blocks: reply };
+  } else if (node.kind === 'tool-call') {
+    for (const tool of dcsToolBlocks(data.root)) {
+      yield { callId: tool.callId, callSeq: tool.seq, blocks: [tool.name, tool.argsRaw ?? tool.call?.argsRaw, ...textBlocks(tool.content)] };
+    }
+  } else if (['user', 'steering', 'context', 'turn-trigger'].includes(node.kind)) {
+    yield { blocks: textBlocks(data.content) };
+  }
+}
+
+function dcsChatAnchor(key, groupPart) {
+  return groupPart === 'reasoning' ? JSON.stringify([key, groupPart]) : key;
+}
+
+function dcsChatSeat(rows, node, groupPart) {
+  const seq = node.readingSeq === undefined ? node.anchorSeq : node.readingSeq;
+  const expected = Number.isSafeInteger(seq) ? String(seq) : undefined;
+  const exact = rows.get(dcsChatAnchor(node.key, groupPart));
+  // An unsplit assistant has one seat with a nested reasoning disclosure.
+  const row = exact ?? (groupPart === 'reasoning' ? rows.get(node.key) : null);
+  if (!row || row.dataset.chatNodeKey !== node.key || row.dataset.chatReadingSeq !== expected
+    || row.dataset.chatFlowKind !== node.kind || !DCS.dom.isRendered(row)) return null;
+  if (row.dataset.chatGroupPart !== undefined && row.dataset.chatGroupPart !== groupPart) return null;
+  if (!exact && !row.querySelector('[data-variant="think"], [data-turn-process-inline]')) return null;
+  return row;
+}
+
+function dcsChatJumpNode(chat, hit, targetSeq) {
+  if (!chat?.nodes?.get || targetSeq === null) return null;
+  const kinds = {
+    user: ['user', 'steering', 'context', 'turn-trigger'],
+    assistant: ['assistant-step'], thinking: ['assistant-step'], tool: ['tool-call'],
+  };
+  let anchor = null;
+  for (const key of chat.order) {
+    const node = chat.nodes.get(key);
+    if (!node || node.visibility !== 'visible' || !kinds[hit.kind]?.includes(node.kind)) continue;
+    if (node.readingSeq === hit.seq || node.anchorSeq === hit.seq) return node;
+    if (node.kind === 'tool-call') {
+      for (const tool of dcsToolBlocks(node.data.root)) if (tool.seq === hit.seq) return node;
+    }
+    if (node.readingSeq === targetSeq || node.anchorSeq === targetSeq) anchor = node;
+  }
+  return anchor;
+}
+
+// Resolve the exact ReasoningRow or ToolCall inside a seat. A renderer with
+// no nested disclosures may expose a flat text body directly on the seat.
+function dcsChatDetail(row, target) {
+  if (target.groupPart === 'reasoning') {
+    const index = target.reasoningIndex ?? 0;
+    if (index === 0) return row.querySelector('[data-variant="think"]') ?? row;
+    return row.querySelectorAll('[data-variant="think"]')[index] ?? null;
+  }
+  if (target.callId !== undefined) {
+    const calls = row.querySelectorAll('[data-chat-call-id]');
+    if (calls.length) return Array.from(calls).find((call) => call.dataset.chatCallId === target.callId) ?? null;
+  }
+  return row;
+}
+
+// The viewport opens outer groups. A member can still own a separate disclosure.
+function dcsOpenChatDetail(row, target, clicked) {
+  if (target.groupPart !== 'reasoning' && row.dataset.chatFlowKind !== 'tool-call') return false;
+  const scope = dcsChatDetail(row, target);
+  const inline = scope?.closest('[data-turn-process-inline][hidden]') ?? row.querySelector('[data-turn-process-inline][hidden]');
+  if (inline && !clicked.has(inline)) {
+    clicked.add(inline);
+    inline.dispatchEvent(new CustomEvent('dsh-chat-reveal-reading-anchor', { bubbles: true }));
+    return true;
+  }
+  const toggle = scope?.querySelector('[data-disclosure-row][aria-expanded="false"], [data-disclosure-row] > button[aria-expanded="false"], [data-sample="bash"][aria-expanded="false"]');
+  if (!toggle || clicked.has(toggle) || !DCS.dom.isRendered(toggle) || toggle.disabled) return false;
+  if (target.callId !== undefined && scope !== row && toggle.closest('[data-chat-call-id]') !== scope) return false;
+  clicked.add(toggle);
+  toggle.click();
+  return true;
+}
+
     /* ===== client/src/30-find-bar.js ===== */
 /* ------------------------------------------------------------------------- *
  * dsh-conversation-search — client part 30: in-conversation find bar + jump.
@@ -3376,10 +3523,14 @@ DCS.startFindBar = function startFindBar(ctx) {
 
   let observer = null;
   let observedFlow = null;
+  let observedRegion = null;
   let observedSessionId = null;
   let observedHistory = null;
   let stopSessionObservation = null;
   let stopHistoryObservation = null;
+  let stopChatObservation = null;
+  let chatCache = new WeakMap();
+  let pendingReveal = null;
   let pollTimer = null;
   let scanTimer = null;
   let toastTimer = null;
@@ -3533,7 +3684,13 @@ DCS.startFindBar = function startFindBar(ctx) {
     try {
       if (paintedRecords !== records) {
         if (records.length > 0) {
-          CSS.highlights.set(FIND_HIGHLIGHT_MATCH, new Highlight(...records.slice(0, FIND_MAX_MATCHES).map((record) => record.range).filter(Boolean)));
+          const ranges = [];
+          for (const record of records) {
+            const range = record.range;
+            if (range) ranges.push(range);
+            if (ranges.length >= FIND_MAX_MATCHES) break;
+          }
+          CSS.highlights.set(FIND_HIGHLIGHT_MATCH, new Highlight(...ranges));
         } else {
           CSS.highlights.delete(FIND_HIGHLIGHT_MATCH);
         }
@@ -3583,8 +3740,14 @@ DCS.startFindBar = function startFindBar(ctx) {
    * rendered rows.
    */
   function mountedFlow(sessionId) {
-    const candidates = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR))
-      .filter((element) => !element.parentElement?.closest(FIND_FLOW_SELECTOR));
+    const all = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR));
+    // ChatView keeps the live flow behind its independent history region.
+    // Resolve that flow first to verify the binding for both views.
+    const live = all.filter((element) => dcsVirtualFlow(element) && element.isConnected
+      && !element.closest('[data-chat-history-region]')
+      && element.closest('[data-conversation-session]')?.getAttribute('data-conversation-session') === sessionId);
+    if (live.length) return live.find((flow) => !flow.closest('[hidden]')) ?? live[0];
+    const candidates = all.filter((element) => !element.parentElement?.closest(FIND_FLOW_SELECTOR));
     const scoped = candidates.filter((element) => element.closest('[data-conversation-session]'));
     const flows = scoped.length > 0
       ? scoped.filter((element) => element.closest('[data-conversation-session]').getAttribute('data-conversation-session') === sessionId)
@@ -3611,6 +3774,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   // never fall back to the legacy assumption that a fresh mount is readable.
   function historyCommit(flow, sessionId, history, renderedHistory) {
     const { chatHistorySession, chatHistoryEpoch, chatHistoryBinding } = flow.dataset;
+    if (dcsVirtualFlow(flow) && (!chatHistoryBinding || flow.dataset.chatFlow === undefined
+      || !['confirmed', 'cached'].includes(history.availability))) return false;
     if (chatHistorySession === undefined && chatHistoryEpoch === undefined && chatHistoryBinding === undefined) return null;
     if (!history.binding || !Number.isSafeInteger(history.epoch) || history.epoch < 0 || chatHistorySession !== sessionId
       || chatHistoryEpoch !== String(history.epoch)
@@ -3890,16 +4055,86 @@ DCS.startFindBar = function startFindBar(ctx) {
     return relative >= -40 && relative <= Math.max(40, port.clientHeight - 40);
   }
 
-  /**
-   * Reveal one match record by its text Range (not just its row: transcript
-   * rows can be taller than the viewport). `align: 'auto'` leaves an already
-   * visible match untouched and aligns from whichever edge it overflows;
-   * `align: 'top'` is used for jump landings so the first visible line is the
-   * matched text.
-   */
+  // Send only the authorized address. The host owns mounting and outer folds.
+  function requestSeat(flow, target, controller) {
+    const live = activeFlow();
+    if (controller.signal.aborted || !dcsVirtualFlow(flow) || (live !== flow && dcsChatRegion(live)?.root !== flow)) return;
+    const { chatHistorySession: sessionId, chatHistoryBinding: bindingId, chatHistoryEpoch } = flow.dataset;
+    flow.dispatchEvent(new CustomEvent('dsh:chat-reveal', {
+      bubbles: true,
+      detail: { key: target.key, groupPart: target.groupPart, sessionId, bindingId,
+        historyEpoch: Number(chatHistoryEpoch), signal: controller.signal },
+    }));
+  }
+
+  function cancelReveal() {
+    pendingReveal?.abort();
+    pendingReveal = null;
+  }
+
+  function revealChatRecord(record, align) {
+    const flow = activeFlow();
+    if (!dcsVirtualFlow(flow)) return false;
+    const history = flowHistory.get(flow);
+    const controller = new AbortController();
+    const clicked = new Set();
+    const deadline = Date.now() + FIND_EXPAND_BUDGET_MS;
+    const intent = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+    let requested = false;
+    let timer;
+    pendingReveal = controller;
+    for (const type of intent) window.addEventListener(type, cancelReveal, true);
+    controller.signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      for (const type of intent) window.removeEventListener(type, cancelReveal, true);
+    }, { once: true });
+    const check = () => {
+      if (controller.signal.aborted) return;
+      if (!getState().open || !sameMatch(record, currentRecord()) || activeFlow() !== flow
+        || !dcsSameHistory(history, flowHistory.get(flow))) return cancelReveal();
+      const region = record.region && dcsChatRegion(flow);
+      if (record.region && record.region !== region?.root) {
+        cancelReveal();
+        rescan({ keepUnselected: true });
+        return;
+      }
+      const root = record.region ?? flow;
+      const chat = region?.chat ?? dcsReadHistoryWindow(ctx, currentSessionId()).chat;
+      const node = chat?.nodes?.get(record.key);
+      const state = getState();
+      if (!modelMatches(node, state, findScope(state)).some((match) => sameMatch(match, record))) return cancelReveal();
+      const row = dcsChatSeat(chatSeats(root), node, record.groupPart);
+      if (!row && !requested) {
+        requested = true;
+        requestSeat(root, record, controller);
+      } else if (row && !dcsOpenChatDetail(row, record, clicked)) {
+        const matches = cachedRowMatches(row, state, findScope(state), record);
+        const match = matches[record.occurrence];
+        if (match || (row.childNodes.length && Date.now() >= deadline)) {
+          cancelReveal();
+          if (row !== record.row || !record.range || clicked.size) rescan({ previousRecord: record });
+          if (!match) patchState({ message: node.kind === 'tool-call' ? 'find.toolFallback' : 'find.extra.noMatchInRow', messageParams: null });
+          DCS.dom.revealRange(match?.range, row, { align, recorrect: false });
+          return;
+        }
+      }
+      if (controller.signal.aborted) return;
+      if (Date.now() >= deadline) {
+        cancelReveal();
+        patchState({ message: row ? 'find.extra.noMatchInRow' : 'find.historyRetry', messageParams: null });
+        return;
+      }
+      timer = setTimeout(check, 50);
+    };
+    check();
+    return true;
+  }
+
   function revealRecord(record, align) {
+    cancelReveal();
     if (!record) return false;
     try {
+      if (record.key) return revealChatRecord(record, align);
       return DCS.dom.revealRange(record.range, record.row, { align: align === 'top' ? 'top' : 'auto' });
     } catch (error) {
       DCS.log.debug('revealRange failed', error);
@@ -3919,8 +4154,11 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   /** Walker over the text nodes of one row, keeping whitespace-only nodes. */
-  function createRowWalker(row) {
-    return document.createTreeWalker(row, NodeFilter.SHOW_TEXT, {
+  function createRowWalker(row, target) {
+    const scope = target && dcsChatDetail(row, target);
+    const calls = target?.callId !== undefined;
+    const response = target?.groupPart === 'response' && !row.dataset.chatGroupPart;
+    return document.createTreeWalker(scope ?? row, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_REJECT;
@@ -3929,6 +4167,10 @@ DCS.startFindBar = function startFindBar(ctx) {
           return NodeFilter.FILTER_REJECT;
         }
         if (parent.closest('[hidden]')) return NodeFilter.FILTER_REJECT;
+        if (target && !scope) return NodeFilter.FILTER_REJECT;
+        if (response && parent.closest('[data-variant="think"]')) return NodeFilter.FILTER_REJECT;
+        if (calls && scope !== row && parent.closest('[data-chat-call-id]') !== scope) return NodeFilter.FILTER_REJECT;
+        if (target?.groupPart === 'reasoning' && parent.closest('[data-disclosure-header]')) return NodeFilter.FILTER_REJECT;
         const rootClass = DCS.CLASS && DCS.CLASS.root ? DCS.CLASS.root : 'dcs-root';
         if (parent.closest('.' + rootClass)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
@@ -3946,8 +4188,8 @@ DCS.startFindBar = function startFindBar(ctx) {
    * Flatten one row into a raw string; a NUL marks a block boundary so a
    * query can never match across paragraphs (the query never contains NUL).
    */
-  function collectRowRaw(row) {
-    const walker = createRowWalker(row);
+  function collectRowRaw(row, part) {
+    const walker = createRowWalker(row, part);
     let raw = '';
     let block = null;
     let hasBlock = false;
@@ -4002,8 +4244,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   /** Second walk of a row: text nodes plus raw offset bookkeeping. */
-  function collectRowSegments(row) {
-    const walker = createRowWalker(row);
+  function collectRowSegments(row, part) {
+    const walker = createRowWalker(row, part);
     const nodes = [];
     const starts = [];
     const ends = [];
@@ -4084,12 +4326,12 @@ DCS.startFindBar = function startFindBar(ctx) {
     return raw.replace(/[^\S\u0000]+/gu, ' ');
   }
 
-  function scanRow(row, needle, matchOptions) {
+  function scanRow(row, needle, matchOptions, part) {
     if (!DCS.dom.isRendered(row)) return [];
-    const preview = collapsePreview(collectRowRaw(row));
+    const preview = collapsePreview(collectRowRaw(row, part));
     const fold = (value) => matchOptions.caseSensitive ? value : DCS.foldCase(value);
     if (!fold(preview).includes(fold(needle))) return [];
-    const segments = collectRowSegments(row);
+    const segments = collectRowSegments(row, part);
     if (!segments) return [];
     const collapsed = collapseRowRaw(segments.raw, true);
     const records = [];
@@ -4109,21 +4351,91 @@ DCS.startFindBar = function startFindBar(ctx) {
     return JSON.stringify([state.query, state.caseSensitive, state.wholeWord]);
   }
 
-  function cachedRowMatches(row, state, scope = findScope(state)) {
+  function cachedRowMatches(row, state, scope = findScope(state), part) {
     if (rowCacheScope !== scope) {
       rowCacheScope = scope;
       rowCache = new WeakMap();
     }
-    const existing = rowCache.get(row);
-    if (existing) return existing;
-    const records = scanRow(row, normalizeQueryText(state.query), state);
-    rowCache.set(row, records);
+    const cache = rowCache.get(row) ?? new Map();
+    const key = part?.rowKey;
+    if (!cache.has(key)) {
+      cache.set(key, scanRow(row, normalizeQueryText(state.query), state, part));
+      rowCache.set(row, cache);
+    }
+    return cache.get(key);
+  }
+
+  function markdownText(source) {
+    const blocks = markdownDocument(source);
+    return blocks?.map(([, tokens]) => tokens.map((token) => typeof token === 'string' ? token : token[1]).join('')).join('\0') ?? source;
+  }
+
+  // Cache only immutable model matches. A Range belongs to a mounted seat and
+  // must be resolved again after recycling, even if the model didn't change.
+  function modelMatches(node, state, scope) {
+    if (node?.visibility !== 'visible') return [];
+    const previous = chatCache.get(node);
+    if (previous?.scope === scope) return previous.records;
+    const records = [];
+    const needle = normalizeQueryText(state.query);
+    for (const { blocks, ...target } of dcsChatParts(node, markdownText)) {
+      const rawText = blocks.filter(Boolean).map(collapsePreview).join('\0');
+      const rowKey = JSON.stringify([node.key, target.groupPart, target.blockIndex, target.callId]);
+      let occurrence = 0;
+      for (const { start } of DCS.findMatches(rawText, needle, state)) {
+        records.push({ key: node.key, ...target, rowKey, rawStart: start, rawText, occurrence: occurrence++ });
+      }
+    }
+    chatCache.set(node, { scope, records });
     return records;
   }
 
+  function chatSeats(flow) {
+    return new Map(leafFlowRows(flow).map((row) => [row.dataset.chatAnchorKey, row]));
+  }
+
+  function* matchBatches(flow, state, scope, rows, region = dcsChatRegion(flow)) {
+    if (!dcsVirtualFlow(flow)) {
+      for (const row of rows ?? leafFlowRows(flow)) yield cachedRowMatches(row, state, scope);
+      return;
+    }
+    const { chat } = dcsReadHistoryWindow(ctx, currentSessionId());
+    const seen = region && new Set();
+    if (region) yield* chatBatches(region.root, region.chat, state, scope, seen, region.root);
+    if (chat?.nodes?.get) yield* chatBatches(flow, chat, state, scope, seen);
+  }
+
+  function* chatBatches(flow, chat, state, scope, seen, region) {
+    const seats = chatSeats(flow);
+    for (const key of chat.order) {
+      if (seen?.has(key)) continue;
+      const node = chat.nodes.get(key);
+      if (region && node?.visibility === 'visible') seen.add(key);
+      const records = modelMatches(node, state, scope);
+      if (!records.length || (!region && !seats.size)) {
+        yield records;
+        continue;
+      }
+      let lastPart = null;
+      let row, mounted;
+      yield records.map((record) => {
+        if (lastPart !== record.rowKey) {
+          lastPart = record.rowKey;
+          row = dcsChatSeat(seats, node, record.groupPart);
+          mounted = row ? cachedRowMatches(row, state, scope, record) : [];
+        }
+        if (!row) return region ? { ...record, region } : record;
+        const dom = mounted[record.occurrence];
+        return { ...record, region, row, domStart: dom?.rawStart, get range() { return dom?.range; } };
+      });
+    }
+  }
+
   function collectMatches(state) {
-    const scope = findScope(state);
-    const records = leafFlowRows(activeFlow()).flatMap((row) => cachedRowMatches(row, state, scope));
+    const records = [];
+    for (const batch of matchBatches(activeFlow(), state, findScope(state))) {
+      for (const record of batch) records.push(record);
+    }
     return { records, truncated: records.length > FIND_MAX_MATCHES };
   }
 
@@ -4192,16 +4504,18 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (records.length > 0) {
       index = opts.keepUnselected ? -1 : 0;
       if (opts.preferRow) {
-        const matched = chooseIndexForRow(records, opts.preferRow);
+        const matched = opts.preferKey
+          ? records.findIndex((record) => record.row === opts.preferRow && record.rowKey === opts.preferKey)
+          : chooseIndexForRow(records, opts.preferRow);
         index = matched >= 0 ? matched : opts.strictPreferRow === true ? -1 : 0;
       } else if (opts.previousRecord) {
         const previous = opts.previousRecord;
         const identity =
-          previous.range && previous.range.startContainer
+          !previous.key && previous.range?.startContainer
             ? records.findIndex(
                 (record) =>
                   record.row === previous.row &&
-                  record.range.startContainer === previous.range.startContainer &&
+                  record.range?.startContainer === previous.range.startContainer &&
                   record.range.startOffset === previous.range.startOffset,
               )
             : -1;
@@ -4224,7 +4538,7 @@ DCS.startFindBar = function startFindBar(ctx) {
           }
           if (remapped >= 0) index = remapped;
           else {
-            const sameRow = records.findIndex((record) => record.row === previous.row);
+            const sameRow = previous.row ? records.findIndex((record) => record.row === previous.row) : -1;
             if (sameRow >= 0) index = sameRow;
             else index = Math.min(Math.max(opts.previousIndex || 0, 0), records.length - 1);
           }
@@ -4268,16 +4582,21 @@ DCS.startFindBar = function startFindBar(ctx) {
       return rescan(options);
     }
     const scope = findScope(state);
-    const current = () => generation === scanGeneration && getState().open && earlierRun === (options.earlierRun ?? null)
-      && getState().status !== 'jumping' && activeFlow() === flow && findScope(getState()) === scope;
+    const region = dcsChatRegion(flow);
+    const current = () => {
+      if (generation !== scanGeneration || !getState().open || earlierRun !== (options.earlierRun ?? null)
+        || getState().status === 'jumping' || activeFlow() !== flow || findScope(getState()) !== scope) return false;
+      const latest = dcsChatRegion(flow);
+      return latest?.root === region?.root && latest?.chat === region?.chat;
+    };
     scanPending = true;
     try {
-      const rows = options.rows ?? leafFlowRows(flow);
+      const rows = dcsVirtualFlow(flow) ? null : options.rows ?? leafFlowRows(flow);
       const records = [];
       const revision = domRevision;
       let started = performance.now();
-      for (const row of rows) {
-        for (const record of cachedRowMatches(row, state, scope)) records.push(record);
+      for (const batch of matchBatches(flow, state, scope, rows, region)) {
+        for (const record of batch) records.push(record);
         if (performance.now() - started >= 8) {
           await nextScanFrame();
           if (!current()) return;
@@ -4285,7 +4604,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         }
       }
       if (!current()) return;
-      if (options.earlierRun && revision !== domRevision) {
+      if (rows && options.earlierRun && revision !== domRevision) {
         const latest = leafFlowRows(flow);
         if (latest.length !== rows.length || latest.some((row, index) => row !== rows[index])) return;
         if (options.match && (affectedDom.get(options.match.row) ?? 0) > revision) return;
@@ -4339,6 +4658,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   function cancelEarlier({ reset = false } = {}) {
+    cancelReveal();
+    if (reset) chatCache = new WeakMap();
     if (earlierRun && !reset) uncertainPage = true;
     earlierRun = null;
     historyPager.cancel({ reset });
@@ -4352,7 +4673,7 @@ DCS.startFindBar = function startFindBar(ctx) {
 
   function sameMatch(left, right) {
     return left && right && left.rawStart === right.rawStart
-      && (left.row === right.row || (left.rowKey && left.rowKey === right.rowKey));
+      && ((left.row && left.row === right.row && !left.key) || (left.rowKey && left.rowKey === right.rowKey));
   }
 
   // Only project syntax whose final DOM shape can be checked. Anything else
@@ -4468,6 +4789,7 @@ DCS.startFindBar = function startFindBar(ctx) {
   function captureCheckedWindow(flow) {
     const window = dcsReadHistoryWindow(ctx, currentSessionId());
     if (!window.assembled || window.firstSeq !== window.eventFirstSeq || !window.chat?.order || !window.chat.nodes?.get) return null;
+    if (dcsVirtualFlow(flow)) return { flow, window: dcsCapturePage(window), rows: new Map() };
     const rows = Array.from(flow.querySelectorAll(FIND_ROW_SELECTOR));
     const mounted = new Set(rows.map((row) => row.dataset.chatNodeKey).filter(Boolean));
     if (!window.chat.order.every((key) => mounted.has(key))) return null;
@@ -4523,6 +4845,45 @@ DCS.startFindBar = function startFindBar(ctx) {
       },
     });
     if (!impact) return { status: 'unconfirmed', reason: 'render-unsupported' };
+    if (dcsVirtualFlow(run.flow)) {
+      // The pager revalidates the copied page before committing this cursor.
+      // Scan changed Nodes only, stopping at the selected occurrence even if
+      // prepending filled in an earlier part of that same Node.
+      const changed = new Set(impact.changed);
+      const region = run.anchor?.region && dcsChatRegion(run.flow);
+      if (run.anchor?.region && region?.root !== run.anchor.region) return { status: 'unconfirmed' };
+      const anchorNode = region?.chat.nodes.get(run.anchor.key);
+      const boundary = anchorNode?.readingSeq ?? anchorNode?.anchorSeq;
+      if (region && !Number.isSafeInteger(boundary)) return { status: 'unconfirmed' };
+      let nearest = null;
+      let started = performance.now();
+      const checked = () => confirm(nearest ? { status: 'match', match: nearest } : { status: 'checked' }, new Map());
+      for (const key of after.chat.order) {
+        if (signal.aborted || earlierRun !== run) return { status: 'unconfirmed' };
+        const selected = key === run.anchor?.key;
+        if (!changed.has(key) && !selected) continue;
+        const node = impact.next.get(key);
+        // A detached region's first hit can precede several loaded live pages.
+        // Only a strictly older sequence can precede that selection.
+        if (region && !((node?.readingSeq ?? node?.anchorSeq) < boundary)) continue;
+        const records = modelMatches(node, run.state, run.scope);
+        for (const record of records) {
+          if (selected && record.rowKey === run.anchor.rowKey) {
+            const at = record.rawText.indexOf(run.anchor.rawText);
+            if (at < 0 || record.rawText.indexOf(run.anchor.rawText, at + 1) >= 0) return { status: 'unconfirmed' };
+            if (record.rawStart === at + run.anchor.rawStart) return checked();
+          }
+          if (changed.has(key)) nearest = record;
+        }
+        if (selected) return { status: 'unconfirmed' };
+        if (performance.now() - started >= 8) {
+          await nextScanFrame();
+          if (activeFlow() !== run.flow) return { status: 'unconfirmed' };
+          started = performance.now();
+        }
+      }
+      return run.anchor && !region ? { status: 'unconfirmed' } : checked();
+    }
     if (impact.changed.length === 0 && impact.stable) {
       // Let the observer deliver mutations queued in the publication tick.
       await nextScanFrame();
@@ -4712,6 +5073,7 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   async function navigate(delta) {
+    cancelReveal();
     if (delta > 0) cancelEarlier();
     if (getState().status === 'jumping' || normalizeQueryText(getState().query) === '') return;
     const flow = activeFlow();
@@ -4725,7 +5087,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       const previousIndex = getState().currentIndex;
       await scanInBatches({ rows, previousRecord: currentRecord(), previousIndex, keepUnselected: previousIndex < 0 });
     }
-    if (!uncertainPage && (scanPending || scanTimer !== null || currentRecords.some((record) => !record.row.isConnected))) {
+    if (!uncertainPage && (scanPending || scanTimer !== null || currentRecords.some((record) => record.row && !record.row.isConnected))) {
       const previousIndex = getState().currentIndex;
       if (scanTimer !== null) clearTimeout(scanTimer);
       scanTimer = null;
@@ -4751,6 +5113,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   /* ------------------------------ observation ----------------------------- */
 
   function teardownObserver() {
+    stopChatObservation?.();
+    stopChatObservation = null;
     if (observer !== null) {
       try {
         observer.disconnect();
@@ -4760,14 +5124,30 @@ DCS.startFindBar = function startFindBar(ctx) {
       observer = null;
     }
     observedFlow = null;
+    observedRegion = null;
     for (const wake of earlierDomWaiters) wake();
   }
 
   function ensureObserver() {
     const flow = activeFlow();
-    if (flow === observedFlow && observer !== null) return;
+    const region = dcsChatRegion(flow);
+    if (flow === observedFlow && region?.root === observedRegion?.root && region?.chat === observedRegion?.chat && observer !== null) return;
     teardownObserver();
     observedFlow = flow;
+    observedRegion = region;
+    if (dcsVirtualFlow(flow)) {
+      const { conversationSource } = dcsReadHistoryWindow(ctx, currentSessionId());
+      stopChatObservation = conversationSource?.subscribe?.(() => {
+        if (activeFlow() !== flow) {
+          dropHistoryMatches();
+          return;
+        }
+        const state = getState();
+        if (state.open && state.status !== 'jumping' && !earlierRun && !uncertainPage && scanTimer === null && normalizeQueryText(state.query)) {
+          scheduleRescan(FIND_MUTATION_DEBOUNCE_MS);
+        }
+      });
+    }
     if (!flow || typeof MutationObserver !== 'function') return;
     observer = new MutationObserver((mutations) => {
       domRevision += 1;
@@ -4789,14 +5169,19 @@ DCS.startFindBar = function startFindBar(ctx) {
       scheduleRescan(FIND_MUTATION_DEBOUNCE_MS);
     });
     try {
-      observer.observe(flow, {
+      const settings = {
         childList: true,
         subtree: true,
         characterData: true,
         attributes: true,
         attributeFilter: ['hidden', 'data-chat-anchor-key', 'data-chat-node-key', 'data-chat-reading-seq',
           'data-chat-history-session', 'data-chat-history-epoch', 'data-chat-history-binding'],
-      });
+      };
+      observer.observe(flow, settings);
+      if (region) observer.observe(region.root, settings);
+      if (dcsVirtualFlow(flow) && flow.parentElement) {
+        observer.observe(flow.parentElement, { attributes: true, attributeFilter: ['hidden'] });
+      }
     } catch (error) {
       DCS.log.warn('find observer attach failed', error);
       teardownObserver();
@@ -4815,6 +5200,8 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   function dropHistoryMatches() {
+    cancelReveal();
+    chatCache = new WeakMap();
     currentRecords = [];
     rowCache = new WeakMap();
     affectedDom = new WeakMap();
@@ -4886,7 +5273,8 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (!getState().open) return;
     observeHistory();
     const flow = activeFlow();
-    if (flow !== observedFlow) {
+    const region = dcsChatRegion(flow);
+    if (flow !== observedFlow || region?.root !== observedRegion?.root || region?.chat !== observedRegion?.chat) {
       if (uncertainPage && flow && earlierEvidence?.flow !== flow) cancelEarlier({ reset: true });
       ensureObserver();
       if (scanTimer === null) scheduleRescan(0);
@@ -5013,6 +5401,17 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (token.history && !dcsSameHistory(token.history, window)) return 'invalidated';
     if (token.history && window.availability === 'unavailable') return 'unavailable';
     if (window.binding && window.availability !== 'unavailable') token.history = window;
+    const region = token.hit && token.sessionId === currentSessionId() && dcsChatRegion(activeFlow());
+    if (region) {
+      if (token.region && token.region.root !== region.root) return 'invalidated';
+      const node = token.region && region.chat.nodes.get(token.region.node.key) === token.region.node
+        ? token.region.node : dcsChatJumpNode(region.chat, token.hit, token.targetSeq);
+      if (node) {
+        token.region = { root: region.root, node };
+        return 'covered';
+      }
+    }
+    if (token.region) return 'invalidated';
     return dcsJumpCoverage(window, token.targetSeq);
   }
 
@@ -5041,6 +5440,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       if (!tokenActive(token)) return false;
       const flow = activeFlow();
       if (flow && flow.isConnected) {
+        if (dcsVirtualFlow(flow)) return true;
         // The flow root itself may be a zero-sized seat; the rendered rows it
         // owns are the real readiness signal.
         const rows = Array.from(flow.querySelectorAll(FIND_ROW_SELECTOR));
@@ -5053,8 +5453,39 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   function trackTargetRow(hit, needleSet, token, window) {
-    const flow = activeFlow();
-    if (!flow) return null;
+    const live = activeFlow();
+    if (!live) return null;
+    const flow = token.region?.root ?? live;
+    if (dcsVirtualFlow(flow)) {
+      const chat = window.chat;
+      const node = token.region?.node ?? (token.virtual && chat?.nodes?.get(token.virtual.key) === token.virtual.node
+        ? token.virtual.node : dcsChatJumpNode(chat, hit, token.targetSeq));
+      if (!node) return null;
+      const groupPart = hit.kind === 'thinking' ? 'reasoning' : hit.kind === 'assistant' ? 'response' : undefined;
+      if (token.virtual?.node !== node || token.virtual.flow !== flow) {
+        const state = getState();
+        const candidates = modelMatches(node, state, findScope(state)).filter((record) => record.groupPart === groupPart);
+        const exact = candidates.find((record) => record.callSeq !== undefined && record.callSeq === hit.seq);
+        const contextual = exact ?? candidates.find((record) => needleSet.context.some((needle) => normalizeForMatch(record.rawText).includes(needle)));
+        const part = contextual ?? candidates[0];
+        token.virtual = { flow, key: node.key, node, groupPart, part, clicked: new Set(), requested: false };
+      }
+      const target = token.virtual;
+      const row = dcsChatSeat(chatSeats(flow), node, groupPart);
+      if (!row) {
+        if (!target.requested) {
+          target.requested = true;
+          requestSeat(flow, target, token.controller);
+        }
+        return null;
+      }
+      if (!row.childNodes.length || (target.part && dcsOpenChatDetail(row, target.part, target.clicked))) return null;
+      const state = getState();
+      const matched = !!target.part && cachedRowMatches(row, state, findScope(state), target.part).length > 0;
+      if (!matched && hit.kind !== 'tool') return null;
+      return { row, matched, virtual: true, expandFailed: !matched, suppressCurrentMatch: !matched };
+    }
+    if (token.virtual) return null;
     if (token.targetSeq === null) return resolveTargetRow(hit, needleSet);
     const rows = Array.from(flow.querySelectorAll(FIND_ROW_SELECTOR));
     const turn = numberOrNull(hit.turn);
@@ -5204,16 +5635,16 @@ DCS.startFindBar = function startFindBar(ctx) {
             landedAt = Date.now();
             // Re-align once more so the row sits at the reading line, not just
             // somewhere inside the viewport.
-            DCS.dom.revealRange(null, tracked.row, { align: 'top' });
+            DCS.dom.revealRange(null, tracked.row, { align: 'top', recorrect: !tracked.virtual });
             lastLandAt = Date.now();
           } else if (Date.now() - landedAt >= FIND_STICK_MS) {
-            finish({ ok: true, row: tracked.row, matched: tracked.matched !== false });
+            finish({ ok: true, ...tracked, matched: tracked.matched !== false });
             return;
           }
         } else {
           landedAt = 0;
           if (Date.now() - lastLandAt >= FIND_TICK_MS) {
-            DCS.dom.revealRange(null, tracked.row, { align: 'top' });
+            DCS.dom.revealRange(null, tracked.row, { align: 'top', recorrect: !tracked.virtual });
             lastLandAt = Date.now();
           }
         }
@@ -5273,9 +5704,10 @@ DCS.startFindBar = function startFindBar(ctx) {
     pushSnippet(hit);
     const state = getState();
     const query = state.query;
-    if (query === '' || !hit || typeof hit.sessionId !== 'string') {
-      return { context, fallback };
-    }
+    if (query === '' || !hit || typeof hit.sessionId !== 'string') return { context, fallback };
+    // A cached conversation has local text and the sidebar snippet only.
+    const localOnly = () => ['cached', 'unavailable'].includes(dcsReadSessionHistory(ctx, hit.sessionId).availability);
+    if (localOnly()) return { context, fallback };
     const options = {
       caseSensitive: hit.caseSensitive === true,
       wholeWord: hit.wholeWord === true,
@@ -5313,7 +5745,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       });
       if (match) pushSnippet(match);
     }
-    if (context.length === 0 && fallback.length === 0) {
+    if (context.length === 0 && fallback.length === 0 && tokenActive(token) && !localOnly()) {
       const seq = numberOrNull(hit.seq);
       if (seq !== null) {
         try {
@@ -5699,6 +6131,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (coverage !== 'covered' || !baseResult?.ok || !activeFlow()) {
       return { ok: false, reason: baseResult?.reason ?? coverage };
     }
+    if (baseResult.virtual) return baseResult;
     if (baseResult.folded) return expandExactFold(hit, token, needleSet, baseResult);
     const baseMatched = Boolean(baseResult && baseResult.ok && baseResult.matched);
     const baseRow = baseResult && baseResult.ok ? baseResult.row : null;
@@ -5798,18 +6231,18 @@ DCS.startFindBar = function startFindBar(ctx) {
    * occurrence), not just the first match in the row. Used after expanding a
    * fold so `currentIndex`/the revealed Range point at the indexed hit.
    */
-  function findContextMatchIndex(records, row, contextNeedles) {
+  function findContextMatchIndex(records, row, contextNeedles, part) {
     if (!row || !Array.isArray(records) || records.length === 0) return -1;
     if (!contextNeedles || contextNeedles.length === 0) return -1;
     const rowIndices = [];
     for (let index = 0; index < records.length; index += 1) {
-      if (records[index].row === row) rowIndices.push(index);
+      if (records[index].row === row && (!part || records[index].rowKey === part.rowKey)) rowIndices.push(index);
     }
     if (rowIndices.length === 0) return -1;
     if (rowIndices.length === 1) return rowIndices[0];
     let segments = null;
     try {
-      segments = collectRowSegments(row);
+      segments = collectRowSegments(row, part);
     } catch (error) {
       segments = null;
     }
@@ -5826,7 +6259,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         const middle = at + Math.floor(needle.length / 2);
         for (const index of rowIndices) {
           const record = records[index];
-          const rawStart = typeof record.rawStart === 'number' ? record.rawStart : -1;
+          const rawStart = record.key ? record.domStart ?? -1 : record.rawStart;
           const position = rawStart >= 0 ? normalizedIndexForRaw(normalized.map, rawStart) : -1;
           const distance = position < 0 ? Infinity : Math.abs(position - middle);
           if (distance < bestDistance) {
@@ -5873,7 +6306,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     }
 
     const flow = activeFlow();
-    if (!flow || jumpCoverage(token) !== 'covered' || !flow.contains(result.row)) {
+    if (!flow || jumpCoverage(token) !== 'covered' || !(token.region?.root ?? flow).contains(result.row)) {
       applyJumpResult(token, { ok: false, reason: 'not-ready' }, hit);
       return;
     }
@@ -5885,7 +6318,10 @@ DCS.startFindBar = function startFindBar(ctx) {
       messageParams: null,
     }));
     flashRow(result.row);
-    rescan({ preferRow: result.row, strictPreferRow: true, scroll: false });
+    rescan({ preferRow: result.row, preferKey: token.virtual?.part?.rowKey, strictPreferRow: true, scroll: false });
+    // A sidebar jump does its own scan. Previous must be able to page before
+    // any later MutationObserver notification (there might not be one).
+    if (result.virtual) checkedWindow = captureCheckedWindow(flow);
     const snapshot = getState();
     const fallbackKey = result.fallbackKey || fallbackMessageKey(hit);
     const usedFallback = result.expandFailed === true || result.looseFallback === true;
@@ -5905,7 +6341,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       Array.isArray(needleSet.context) &&
       needleSet.context.length > 0
     ) {
-      const contextIndex = findContextMatchIndex(currentRecords, result.row, needleSet.context);
+      const contextIndex = findContextMatchIndex(currentRecords, result.row, needleSet.context, token.virtual?.part);
       if (contextIndex >= 0 && contextIndex !== landingIndex) {
         landingIndex = contextIndex;
         findBarStore.update((current) => ({ ...current, currentIndex: contextIndex }));
@@ -5932,7 +6368,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       // Land the row itself; when the row still exposes the original query,
       // reveal that occurrence at the top so the reader sees the preview text.
       if (landingIndex >= 0) revealRecord(currentRecords[landingIndex], 'top');
-      else if (result.row) DCS.dom.revealRange(null, result.row, { align: 'top' });
+      else if (result.row) DCS.dom.revealRange(null, result.row, { align: 'top', recorrect: !result.virtual });
       showToast({ text: t(fallbackKey), tone: 'info' });
     } else if (!result.matched) {
       showToast({ text: t('find.notFound'), tone: 'error' });
@@ -5940,7 +6376,7 @@ DCS.startFindBar = function startFindBar(ctx) {
       // Jump landing: the first visible line should be the matched text.
       revealRecord(currentRecords[landingIndex], 'top');
     } else if (result.row) {
-      DCS.dom.revealRange(null, result.row, { align: 'top' });
+      DCS.dom.revealRange(null, result.row, { align: 'top', recorrect: !result.virtual });
     }
     if (hit && typeof hit.title === 'string' && hit.title !== '') {
       DCS.log.debug('landed hit in session', hit.title);
@@ -5979,13 +6415,13 @@ DCS.startFindBar = function startFindBar(ctx) {
     const token = beginJumpToken();
     token.sessionId = sessionId;
     token.targetSeq = targetSeq;
+    token.hit = hit;
     openForJump({
       query,
       caseSensitive: hit.caseSensitive === true,
       wholeWord: hit.wholeWord === true,
       targetSeq,
     });
-    const needleSetPromise = buildNeedles(hit, token).catch(() => emptyNeedleSet());
     try {
       if (currentSessionId() !== sessionId) {
         DCS.sessions.open(ctx, sessionId);
@@ -6005,7 +6441,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         applyJumpResult(token, { ok: false, reason: 'timeout' }, hit);
         return;
       }
-      const needleSet = await needleSetPromise;
+      const needleSet = await buildNeedles(hit, token).catch(() => emptyNeedleSet());
       if (!tokenActive(token)) return;
       setJumpProgress({ phase: 'loading', seq: loadedFirstSeq(sessionId), targetSeq });
       const result = await patrolTarget(hit, token, needleSet);
