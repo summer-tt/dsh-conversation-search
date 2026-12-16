@@ -602,6 +602,20 @@ describe('index build, incremental update and persistence', () => {
     assert.equal(getEntry(index, 'child-origin', 0).text, '子会话内容 SUBMARK');
   });
 
+  test('rc.2 side conversations stay out of the main search and rewinds remain searchable', () => {
+    const subRoot = path.join(TEST_DIR, 'side-and-rewind');
+    for (const origin of ['side', 'rewind']) {
+      writeSession(subRoot, PROJECT, origin, [userEvent(0, 'ORIGINMARK')], {
+        header: { ...header(origin, `/tmp/${PROJECT}`), parentSession: 'parent', origin },
+      });
+    }
+    const { index } = buildIndex({ root: subRoot });
+    assert.equal(isSubagentSession(index.sessions.side.meta), false);
+    assert.deepEqual(searchIndex(index, 'ORIGINMARK').sessions.map(row => row.sessionId), ['rewind']);
+    assert.equal(searchIndex(index, 'ORIGINMARK', { includeSubagents: true }).totalHits, 2);
+    assert.equal(getEntry(index, 'side', 0).text, 'ORIGINMARK');
+  });
+
   test('updateIndex re-parses only files whose size or mtime changed', () => {
     const { index: first } = buildIndex({ root });
     const unchanged = updateIndex(first, { root });

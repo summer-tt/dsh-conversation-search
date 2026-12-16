@@ -682,6 +682,35 @@ function historyFixture(options) {
 
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
 
+test('an inherited fold blocks older history reads without blocking the visible suffix', async () => {
+  const { client, ctx, session, makeSearch } = historyFixture()
+  const { snapshot } = ctx.uiConversation.binding(ctx.sessions.binding('s'))
+  const initial = snapshot.getSnapshot()
+  snapshot.publish({ ...initial, history: { ...initial.history, firstSeq: 120 }, inheritedHistoryFolded: true })
+  session.loadOlder = session.loadThrough = () => assert.fail('must not open folded history')
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  const jump = seq => client.dcsLoadJumpHistory(ctx, 's', seq, { signal: new AbortController().signal, timeoutMs: 40 })
+  assert.equal((await search(() => assert.fail('no page to inspect'))).status, 'inherited-folded')
+  assert.equal((await jump(50)).status, 'inherited-folded')
+  assert.equal((await jump(110)).status, 'inherited-folded')
+  assert.equal((await jump(125)).status, 'covered')
+  snapshot.publish(initial)
+  assert.equal((await jump(110)).status, 'covered')
+})
+
+test('folding inherited history during a page check discards the pending match', async () => {
+  const { client, ctx, session, publishPage, makeSearch } = historyFixture()
+  const { snapshot } = ctx.uiConversation.binding(ctx.sessions.binding('s'))
+  const search = makeSearch(client.dcsCreateHistoryPager(ctx))
+  session.loadOlder = () => publishPage(50)
+  const result = await search(() => {
+    snapshot.publish({ ...snapshot.getSnapshot(), inheritedHistoryFolded: true })
+    return { status: 'match', match: 'hidden' }
+  })
+  assert.equal(result.status, 'inherited-folded')
+  assert.equal(result.match, undefined)
+})
+
 test('earlier search checks assembled pages in order and stops at the first rendered hit', async () => {
   const { client, ctx, session, publishPage, assemble, chat, groups, makeSearch } = historyFixture()
   const pager = client.dcsCreateHistoryPager(ctx)
@@ -1502,6 +1531,70 @@ test('virtual history region stops supplying matches when the getter loses autho
   assert.equal(bar.getState().matches.length, 0)
   assert.equal(current(), undefined)
   assert.equal(regionRequests.length, 1)
+})
+
+test('find keys belong to the main chat, leaving side editors and embedded conversations alone', t => {
+  const { bar, ctx, flow, dom, windowListeners } = virtualChat(t)
+  const owner = flow.closest('[data-conversation-session]')
+  const key = (target, name = 'f') => {
+    const events = []
+    for (const handler of windowListeners.get('keydown')) handler({
+      key: name, metaKey: name === 'f', target,
+      preventDefault() { events.push('prevent') }, stopPropagation() { events.push('stop') },
+    })
+    return events
+  }
+  const embedded = dom.document.createElement('div')
+  embedded.setAttribute('data-conversation-session', 's')
+  embedded.setAttribute('data-conversation-variant', 'embedded')
+  const side = { closest: selector => selector === '[data-conversation-session]' ? embedded : null }
+  const editor = dom.document.createElement('textarea')
+  assert.deepEqual(key(editor), [])
+  assert.deepEqual(key(side), [])
+  ctx.layout.panelInfo.getSnapshot = () => ({ activePanelId: 'settings' })
+  assert.deepEqual(key(dom.document.body), [])
+  ctx.layout.panelInfo.getSnapshot = () => ({ activePanelId: null })
+  assert.equal(bar.getState().open, false)
+  owner.setAttribute('data-conversation-variant', 'main')
+  assert.deepEqual(key(flow), ['prevent', 'stop'])
+  assert.equal(bar.getState().open, true)
+  assert.deepEqual(key(side, 'Escape'), [])
+  assert.deepEqual(key(editor), [])
+  assert.equal(bar.getState().open, true)
+  assert.deepEqual(key(dom.document.body, 'Escape'), ['prevent', 'stop'])
+  assert.equal(bar.getState().open, false)
+})
+
+test('a folded inherited prefix cannot supply detached hits or trigger a sidebar seek', async t => {
+  const { bar, ctx, session, regionRequests, previous } = withHistoryRegion(t)
+  const { snapshot } = ctx.uiConversation.binding(ctx.sessions.binding('s'))
+  const before = snapshot.getSnapshot()
+  snapshot.publish({ ...before, inheritedHistoryFolded: true })
+  session.loadThrough = session.loadOlder = () => assert.fail('folded history must stay closed')
+  bar.openFindBar('needle')
+  await waitForFind(() => bar.getState().matches.length === 2)
+  await bar.jumpToHit({ sessionId: 's', kind: 'user', seq: 70, query: 'needle', snippet: 'historic needle' })
+  assert.equal(bar.getState().message, 'find.inheritedFolded')
+  assert.equal(regionRequests.length, 0)
+  bar.openFindBar('missing')
+  previous()
+  await waitForFind(() => bar.getState().earlierStatus === 'find.inheritedFolded')
+  snapshot.publish(before)
+  bar.openFindBar('needle')
+  await waitForFind(() => bar.getState().matches.length === 3)
+})
+
+test('virtual question replies use only rendered headings and submitted answer values', async t => {
+  const { bar, add } = virtualChat(t)
+  add('reply', 110, 'question-reply', {
+    callId: 'internal', text: 'raw needle',
+    questions: [{ id: 'one', header: 'needle', question: 'needle' }, { id: 'two', header: 'needle', question: 'question' }],
+    answers: [{ id: 'one', selected: ['needle'], custom: ' needle ' }, { id: 'absent', selected: ['needle'] }],
+  })
+  add('fallback', 120, 'question-reply', { questions: [], answers: [], text: 'fallback needle' })
+  bar.openFindBar('needle')
+  await waitForFind(() => bar.getState().matches.length === 5)
+  assert.deepEqual(Array.from(bar.getState().matches, match => match.key), ['reply', 'reply', 'reply', 'reply', 'fallback'])
 })
 
 test('virtual Ctrl+F input can reveal its only offscreen match by Enter', async (t) => {

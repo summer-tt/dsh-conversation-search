@@ -32,7 +32,7 @@ function sidebarTab(registry, disposed) {
   assert.ok(source.includes(anchor), 'Sidebar bundle changed: cannot expose builtinTabs');
   const require = createRequire(import.meta.url);
   const load = (id) => {
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') return {}; // No rendering in this test.
+    if (id === '@deepseek-ai/dsh-client-ui-primitives' || id === '@deepseek-ai/dsh-client-ui-primitives/client') return {}; // No rendering in this test.
     const entry = { react: 'react/index.js', 'react/jsx-runtime': 'react/jsx-runtime.js',
       'react-dom': 'react-dom/index.js', 'react-dom/client': 'react-dom/client.js' }[id];
     assert.ok(entry, `Unexpected Sidebar import: ${id}`);
@@ -50,8 +50,18 @@ function sidebarTab(registry, disposed) {
   client.api.sidechatDispose = async (id) => disposed.resolve(id);
   const tabs = client.builtinTabs({ get: (key) => key === 'uiWorkspace' ? registry : undefined });
   const tab = tabs.find(({ id }) => id === 'sidechat');
-  assert.equal(typeof tab?.onClose, 'function', 'Sidebar must register a sidechat close handler');
-  return tab;
+  if (tab?.nativeKind === 'dsh-better-sidebar:sidechat') {
+    // 0.35 delegates individual tabs to the official sidechat plugin. Closing
+    // its hub must not archive a conversation. Exercise an explicit archive.
+    assert.equal(tab.onClose, undefined);
+    assert.equal(typeof tab.component, 'function');
+    return id => registry.archiveSession(id, { stopActivity: true });
+  }
+  assert.equal(typeof tab?.onClose, 'function', 'Legacy Sidebar must register a sidechat close handler');
+  return async id => {
+    tab.onClose({ meta: { threadId: id } });
+    assert.equal(await disposed.promise, id);
+  };
 }
 
 async function ready(worker) {
@@ -89,7 +99,7 @@ test('Sidebar close, workspace archive, search through EIO and recovery', { time
     global: { set: async (state) => fs.writeFileSync(stateFile, JSON.stringify(state)) },
   });
   const disposed = Promise.withResolvers();
-  const tab = sidebarTab(registry, disposed);
+  const archive = sidebarTab(registry, disposed);
   // Only the synthetic project listing in this child can fail. IPC preserves request order.
   const fault = `
     import fs from 'node:fs';
@@ -117,8 +127,7 @@ test('Sidebar close, workspace archive, search through EIO and recovery', { time
   const hits = async (query) => (await api.search(query, {}, (sid) => !registry.archivedSessionIds.includes(sid))).totalSessions;
   assert.equal((await ready(worker)).sessions, 1);
   assert.equal(await hits('retained'), 1);
-  tab.onClose({ meta: { threadId: id } });
-  assert.equal(await disposed.promise, id);
+  await archive(id);
   assert.deepEqual(events, ['workspace/session-stop', 'workspace/session-archived']);
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile)).archivedSessionIds, [id]);
   assert.equal(await hits('retained'), 0);

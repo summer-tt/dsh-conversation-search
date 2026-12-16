@@ -106,7 +106,7 @@ query：`q`（必填，非空）、`caseSensitive`（`1`/`0`）、`wholeWord`（
 - `results` 按「本会话内最新命中时间」倒序；每个 session 的 `hits` 按 `seq` 升序，最多 50 条，`hitCount` 是全部命中数，`hitsTruncated` 表示是否被截断。
 - `truncated` = 命中的会话总数超过 `limit`（面板据此提示缩小关键词）。
 - `kinds` 是条目类型过滤（用户 / 助手 / 工具 / 思考 复选框）：在计数、会话排序与截断**之前**生效；缺省为 `user,assistant`（面板默认只搜用户提问 + 助手回复）；显式空范围或未知类型 → HTTP 400 `{ code:'bad-kinds' }`（不静默返回空结果）。
-- `includeSubagents` 默认 `0`：**subagent 子会话默认不参与搜索**（`header.parentSession` 非空或 `header.origin === 'subagent'`）。这类会话无法用 `uiWorkspace.openSession(id)` 打开为主视图，命中后跳转会显示旧会话/定位失败，因此默认从 `results/totalSessions/hits/truncated` 中完全排除；传 `1` 可显式包含（未来选项）。非法值按默认 `0` 处理。子会话的条目仍然在索引里，`/session`、`/message` 仍可按 id 命中（见下）。
+- `includeSubagents` 默认 `0`，排除 `origin` 为 `subagent`、`side` 的会话以及未记录 `origin` 但有 `parentSession` 的旧版子会话。`origin` 为 `rewind` 的会话可以在主视图中打开，即使记录了父会话也保留。过滤先于计数与截断。传 `1` 可显式包含子会话，非法值按默认 `0` 处理。
 - `kind` ∈ `user | assistant | tool | thinking`。`thinking` 是 assistant 消息的 `reasoning` 块（见 §3），与它所属 assistant 条目共享 `seq/turn/anchorSeq`。
 - 索引未 ready：HTTP 503 + `{ ok:false, error:{ code:'indexing', message } }`。
 - `q` 去空白后为空：HTTP 400 + `{ ok:false, error:{ code:'empty-query' } }`。
@@ -119,7 +119,7 @@ query：`sessionId`、`q`、`caseSensitive`、`wholeWord`、`kinds`（同上；�
 { "ok": true, "sessionId": "...", "title": "...", "hitCount": 27, "hitsTruncated": false, "hits": [ /* 同上 hit 形状 */ ] }
 ```
 
-- `/session` 是**显式 id 查询**（查找条补 snippet），因此默认包含 subagent 子会话；传 `includeSubagents=0` 可与 `/search` 默认范围保持一致。
+- `/session` 按 id 查询，默认包含子代理和侧聊会话。传 `includeSubagents=0` 可与 `/search` 默认范围保持一致。
 - 未知 session：HTTP 404 `{ ok:false, error:{ code:'unknown-session' } }`；非法 `kinds`：HTTP 400 `{ ok:false, error:{ code:'bad-kinds' } }`。
 
 ### GET /api/dsh-conversation-search/message
@@ -160,7 +160,7 @@ query：`sessionId`、`seq`。校验某条命中是否仍存在于索引/会话�
 - 标题：`session/title` 事件（取 seq 最大者）的 `data.title`；没有则用首条 `user/message` 文本截前 40 字；再没有用「未命名会话」。
 - `updatedAt`：该会话所有事件 `time` 的最大值（无则文件 mtime）。`createdAt` 取 header。
 - `sessionId`：header `id`，缺失时用目录名去掉 `session-` 前缀。
-- **subagent 子会话**：header 带 `parentSession`（父会话 id）或 `origin:'subagent'`，目录名是裸 uuid。它们**仍完整入索引**（体积/条目不变，`status.sessions` 也计入），但默认不参与 `/search`：这些会话无法用 `uiWorkspace.openSession(id)` 打开为主视图，命中后跳转会显示旧会话/定位失败。过滤发生在搜索层（`searchIndex({includeSubagents:false})` 默认），不影响 `/session`、`/message` 按 id 取数据。
+- 子代理和侧聊会话仍完整入索引，`status.sessions` 也计入。默认在 `searchIndex` 中按 `includeSubagents` 规则过滤，不影响 `/session`、`/message` 按 id 取数据。
 - 搜索：对规范化文本做**子串扫描**（requirements §7），不建倒排索引、不依赖 sqlite。大小写不敏感 = 两侧 `toLocaleLowerCase()`；全词 = 命中两侧不是 `[\p{L}\p{N}_]`（或字符串边界）。查询可用 `kinds` 收窄条目类型（默认 `user,assistant`）；过滤先于命中计数/排序/截断；`includeSubagents` 默认关闭（见上）。
 - 命中位置 `matchStart/matchLength` 是相对 `snippet` 的坐标（snippet 两侧各 60 字符，超出加 `…`）。
 - 搜索子进程持有内存索引并执行查询，Web Host 通过 IPC 转发参数和结果。

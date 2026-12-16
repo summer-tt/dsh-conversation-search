@@ -66,6 +66,7 @@ function dcsReadHistoryWindow(ctx, sessionId) {
     firstSeq: conversation?.history?.firstSeq ?? null,
     reconciliation: conversation?.history?.reconciliation,
     assembled: conversation?.history !== undefined,
+    inheritedFolded: conversation?.inheritedHistoryFolded === true,
     chat,
     groups,
     groupEntries: groups?.entries,
@@ -192,6 +193,9 @@ function dcsJumpCoverage(window, targetSeq) {
   const readiness = dcsHistoryReadiness(window);
   if (readiness !== 'ready' && readiness !== 'cached') return readiness;
   if (targetSeq === null) return 'covered';
+  // The event feed can retain the inherited prefix while Chat withholds it.
+  // Only the assembled suffix can prove that an indexed hit is visible.
+  if (window.inheritedFolded && (window.firstSeq === null || targetSeq < window.firstSeq)) return 'inherited-folded';
   const firstSeq = window.assembled ? window.firstSeq : window.eventFirstSeq;
   if (firstSeq !== null && firstSeq <= targetSeq && window.eventLastSeq !== null && targetSeq <= window.eventLastSeq) {
     return 'covered';
@@ -321,7 +325,8 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     if (beyondWindow !== true) return Promise.resolve({ status: 'within-window', pages: 0 });
     if (active?.sessionId === sessionId && Object.is(active.scope, scope)) return active.promise;
     cancel();
-    const run = { sessionId, scope, baseline, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
+    const window = dcsReadHistoryWindow(ctx, sessionId);
+    const run = { sessionId, scope, baseline, initial: dcsCapturePage(window), conversationSource: window.conversationSource, controller: new AbortController() };
     active = run;
     run.promise = Promise.resolve().then(() => search(run, checkPage)).finally(() => {
       if (active === run) active = null;
@@ -339,6 +344,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     const invalidated = (window) => {
       if (DCS.sessions.currentSessionId(ctx) !== sessionId || !dcsSameHistory(initial, window)) return 'invalidated';
       if (window.availability === 'unavailable' && initial.availability !== 'unavailable') return 'unavailable';
+      if (window.inheritedFolded) return 'inherited-folded';
       return null;
     };
     const ended = (window) => invalidated(window) ?? (signal.aborted ? 'cancelled' : null);
@@ -351,6 +357,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     };
     const unsubscriptions = [ctx.sessions.list, initial.binding?.session]
       .map((source) => source?.subscribe?.(stopOnInvalidation));
+    unsubscriptions.push(run.conversationSource?.subscribe?.(() => {
+      if (run.conversationSource.getSnapshot().inheritedHistoryFolded !== true) return;
+      if (active === run) checkpoint = null;
+      controller.abort();
+    }));
     try {
       return await searchPages();
     } finally {

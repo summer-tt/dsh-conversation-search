@@ -14,6 +14,8 @@ function dcsChatRegion(flow) {
       || root.closest('[data-conversation-session]') !== flow.closest('[data-conversation-session]')
       || root.dataset.chatHistorySession !== sessionId || root.dataset.chatHistoryBinding !== bindingId
       || root.dataset.chatHistoryEpoch !== epoch) continue;
+    // A fold may have already committed in the store while the old region is still mounted.
+    if (dcsReadHistoryWindow(DCS.ctx, sessionId).inheritedFolded) return null;
     const snapshot = root.getChatHistoryRegion?.();
     if (snapshot?.sessionId === sessionId && snapshot.bindingId === bindingId && snapshot.historyEpoch === Number(epoch)
       && snapshot.chat?.order && snapshot.chat.nodes?.get) return { root, chat: snapshot.chat };
@@ -53,6 +55,19 @@ function* dcsChatParts(node, markdown) {
     for (const tool of dcsToolBlocks(data.root)) {
       yield { callId: tool.callId, callSeq: tool.seq, blocks: [tool.name, tool.argsRaw ?? tool.call?.argsRaw, ...textBlocks(tool.content)] };
     }
+  } else if (node.kind === 'question-reply') {
+    // Match QuestionReplyBubble. Its raw payload also contains hidden IDs and options.
+    const questions = data.questions ?? [];
+    const blocks = questions.length ? [] : [data.text];
+    for (const question of questions) {
+      if (question.header && question.header !== question.question) blocks.push(question.header);
+      const answer = data.answers?.find(item => item.id === question.id);
+      const values = [...(answer?.selected ?? [])];
+      const custom = answer?.custom?.trim();
+      if (custom) values.push(custom);
+      blocks.push(question.question, values.join(', '));
+    }
+    yield { blocks };
   } else if (['user', 'steering', 'context', 'turn-trigger'].includes(node.kind)) {
     yield { blocks: textBlocks(data.content) };
   }
@@ -78,8 +93,8 @@ function dcsChatSeat(rows, node, groupPart) {
 function dcsChatJumpNode(chat, hit, targetSeq) {
   if (!chat?.nodes?.get || targetSeq === null) return null;
   const kinds = {
-    user: ['user', 'steering', 'context', 'turn-trigger'],
-    assistant: ['assistant-step'], thinking: ['assistant-step'], tool: ['tool-call'],
+    user: ['user', 'steering', 'context', 'turn-trigger', 'question-reply'],
+    assistant: ['assistant-step'], thinking: ['assistant-step'], tool: ['tool-call', 'question-reply'],
   };
   let anchor = null;
   for (const key of chat.order) {

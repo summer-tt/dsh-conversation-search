@@ -411,9 +411,15 @@ const dcsApi = {
 /* ------------------------------- DOM helpers ------------------------------ */
 
 const dcsDom = {
-  /** All candidate transcript roots, in DOM order. */
+  /** Embedded chats can render the same Session as the main view. */
   flowCandidates() {
-    return Array.from(document.querySelectorAll('[data-slot="conversation.chat.flow"], [data-chat-flow]'));
+    return Array.from(document.querySelectorAll('[data-slot="conversation.chat.flow"], [data-chat-flow]'))
+      .filter(element => !element.closest('[data-conversation-variant="embedded"]'));
+  },
+
+  mainScroll() {
+    return document.querySelector('[data-conversation-variant="main"] [data-conversation-scroll]')
+      ?? dcsDom.flowRoot()?.closest('[data-conversation-scroll]');
   },
 
   /**
@@ -445,7 +451,7 @@ const dcsDom = {
 
   /** The scrollable conversation viewport that carries the transcript. */
   scrollRoot() {
-    const marked = document.querySelector('[data-conversation-scroll]');
+    const marked = dcsDom.mainScroll();
     if (marked) return marked;
     const flow = dcsDom.flowRoot();
     if (!flow) return null;
@@ -837,8 +843,8 @@ const dcsDom = {
    */
   conversationBox() {
     const candidates = [
-      document.querySelector('[data-conversation-scroll]'),
-      document.querySelector('[data-slot="conversation.view"]'),
+      dcsDom.mainScroll(),
+      document.querySelector('[data-conversation-variant="main"] [data-slot="conversation.view"]'),
       dcsDom.flowRoot(),
     ];
     for (const target of candidates) {
@@ -2440,6 +2446,7 @@ function dcsReadHistoryWindow(ctx, sessionId) {
     firstSeq: conversation?.history?.firstSeq ?? null,
     reconciliation: conversation?.history?.reconciliation,
     assembled: conversation?.history !== undefined,
+    inheritedFolded: conversation?.inheritedHistoryFolded === true,
     chat,
     groups,
     groupEntries: groups?.entries,
@@ -2566,6 +2573,9 @@ function dcsJumpCoverage(window, targetSeq) {
   const readiness = dcsHistoryReadiness(window);
   if (readiness !== 'ready' && readiness !== 'cached') return readiness;
   if (targetSeq === null) return 'covered';
+  // The event feed can retain the inherited prefix while Chat withholds it.
+  // Only the assembled suffix can prove that an indexed hit is visible.
+  if (window.inheritedFolded && (window.firstSeq === null || targetSeq < window.firstSeq)) return 'inherited-folded';
   const firstSeq = window.assembled ? window.firstSeq : window.eventFirstSeq;
   if (firstSeq !== null && firstSeq <= targetSeq && window.eventLastSeq !== null && targetSeq <= window.eventLastSeq) {
     return 'covered';
@@ -2695,7 +2705,8 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     if (beyondWindow !== true) return Promise.resolve({ status: 'within-window', pages: 0 });
     if (active?.sessionId === sessionId && Object.is(active.scope, scope)) return active.promise;
     cancel();
-    const run = { sessionId, scope, baseline, initial: dcsCapturePage(dcsReadHistoryWindow(ctx, sessionId)), controller: new AbortController() };
+    const window = dcsReadHistoryWindow(ctx, sessionId);
+    const run = { sessionId, scope, baseline, initial: dcsCapturePage(window), conversationSource: window.conversationSource, controller: new AbortController() };
     active = run;
     run.promise = Promise.resolve().then(() => search(run, checkPage)).finally(() => {
       if (active === run) active = null;
@@ -2713,6 +2724,7 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     const invalidated = (window) => {
       if (DCS.sessions.currentSessionId(ctx) !== sessionId || !dcsSameHistory(initial, window)) return 'invalidated';
       if (window.availability === 'unavailable' && initial.availability !== 'unavailable') return 'unavailable';
+      if (window.inheritedFolded) return 'inherited-folded';
       return null;
     };
     const ended = (window) => invalidated(window) ?? (signal.aborted ? 'cancelled' : null);
@@ -2725,6 +2737,11 @@ function dcsCreateHistoryPager(ctx, { maxPages = 3, budgetMs = 2000, now = () =>
     };
     const unsubscriptions = [ctx.sessions.list, initial.binding?.session]
       .map((source) => source?.subscribe?.(stopOnInvalidation));
+    unsubscriptions.push(run.conversationSource?.subscribe?.(() => {
+      if (run.conversationSource.getSnapshot().inheritedHistoryFolded !== true) return;
+      if (active === run) checkpoint = null;
+      controller.abort();
+    }));
     try {
       return await searchPages();
     } finally {
@@ -2870,6 +2887,8 @@ function dcsChatRegion(flow) {
       || root.closest('[data-conversation-session]') !== flow.closest('[data-conversation-session]')
       || root.dataset.chatHistorySession !== sessionId || root.dataset.chatHistoryBinding !== bindingId
       || root.dataset.chatHistoryEpoch !== epoch) continue;
+    // A fold may have already committed in the store while the old region is still mounted.
+    if (dcsReadHistoryWindow(DCS.ctx, sessionId).inheritedFolded) return null;
     const snapshot = root.getChatHistoryRegion?.();
     if (snapshot?.sessionId === sessionId && snapshot.bindingId === bindingId && snapshot.historyEpoch === Number(epoch)
       && snapshot.chat?.order && snapshot.chat.nodes?.get) return { root, chat: snapshot.chat };
@@ -2909,6 +2928,19 @@ function* dcsChatParts(node, markdown) {
     for (const tool of dcsToolBlocks(data.root)) {
       yield { callId: tool.callId, callSeq: tool.seq, blocks: [tool.name, tool.argsRaw ?? tool.call?.argsRaw, ...textBlocks(tool.content)] };
     }
+  } else if (node.kind === 'question-reply') {
+    // Match QuestionReplyBubble. Its raw payload also contains hidden IDs and options.
+    const questions = data.questions ?? [];
+    const blocks = questions.length ? [] : [data.text];
+    for (const question of questions) {
+      if (question.header && question.header !== question.question) blocks.push(question.header);
+      const answer = data.answers?.find(item => item.id === question.id);
+      const values = [...(answer?.selected ?? [])];
+      const custom = answer?.custom?.trim();
+      if (custom) values.push(custom);
+      blocks.push(question.question, values.join(', '));
+    }
+    yield { blocks };
   } else if (['user', 'steering', 'context', 'turn-trigger'].includes(node.kind)) {
     yield { blocks: textBlocks(data.content) };
   }
@@ -2934,8 +2966,8 @@ function dcsChatSeat(rows, node, groupPart) {
 function dcsChatJumpNode(chat, hit, targetSeq) {
   if (!chat?.nodes?.get || targetSeq === null) return null;
   const kinds = {
-    user: ['user', 'steering', 'context', 'turn-trigger'],
-    assistant: ['assistant-step'], thinking: ['assistant-step'], tool: ['tool-call'],
+    user: ['user', 'steering', 'context', 'turn-trigger', 'question-reply'],
+    assistant: ['assistant-step'], thinking: ['assistant-step'], tool: ['tool-call', 'question-reply'],
   };
   let anchor = null;
   for (const key of chat.order) {
@@ -3051,6 +3083,7 @@ Object.assign(DCS.zh, {
   'find.expandedFallback': '命中位于折叠内容中，已定位到所在步骤，展开后可见',
   'find.toolFallback': '命中位于工具输出中，已定位到相关工具调用；完整输出可在「查看」中打开',
   'find.historyUnavailable': '当前无法读取会话历史',
+  'find.inheritedFolded': '继承的历史已折叠，请展开后再查找。',
   'find.historyViewPending': '等待聊天视图更新。若提示持续出现，请重新打开聊天视图。',
   'find.foldedUnavailable': '命中仍在折叠内容中，请展开后查看。',
   'find.earlierSearching': '正在查找更早的历史…',
@@ -3072,6 +3105,7 @@ Object.assign(DCS.en, {
   'find.expandedFallback': 'The match is inside collapsed content; landed on its step — expand it to see the text',
   'find.toolFallback': 'The hit is inside tool output; landed on the related tool call — open “View” for the full output',
   'find.historyUnavailable': 'Conversation history is currently unavailable',
+  'find.inheritedFolded': 'Expand inherited history to search earlier messages.',
   'find.historyViewPending': 'Waiting for the chat view to update. Reopen the chat view if this persists.',
   'find.foldedUnavailable': 'The match is still folded. Expand the content to view it.',
   'find.earlierSearching': 'Searching older history…',
@@ -3265,7 +3299,7 @@ function FindBarOverlay(props) {
     window.addEventListener('resize', onResize);
     let observer = null;
     const observeView = () => {
-      const view = document.querySelector('[data-slot="conversation.view"]') || DCS.dom.flowRoot();
+      const view = DCS.dom.mainScroll() || DCS.dom.flowRoot();
       if (!view || typeof ResizeObserver !== 'function') return;
       if (observer) observer.disconnect();
       observer = new ResizeObserver(() => measure());
@@ -3740,7 +3774,7 @@ DCS.startFindBar = function startFindBar(ctx) {
    * rendered rows.
    */
   function mountedFlow(sessionId) {
-    const all = Array.from(document.querySelectorAll(FIND_FLOW_SELECTOR));
+    const all = DCS.dom.flowCandidates();
     // ChatView keeps the live flow behind its independent history region.
     // Resolve that flow first to verify the binding for both views.
     const live = all.filter((element) => dcsVirtualFlow(element) && element.isConnected
@@ -5005,6 +5039,10 @@ DCS.startFindBar = function startFindBar(ctx) {
   async function runEarlier(flow, state) {
     if (earlierRun) return;
     const observed = dcsReadHistoryWindow(ctx, currentSessionId());
+    if (observed.inheritedFolded) {
+      patchState({ earlierStatus: 'find.inheritedFolded' });
+      return;
+    }
     const baseline = checkedWindow?.flow === flow && dcsSameHistory(checkedWindow.window, observed) ? checkedWindow : null;
     if (!baseline) {
       patchState({ earlierStatus: 'find.earlierReopen' });
@@ -5065,7 +5103,8 @@ DCS.startFindBar = function startFindBar(ctx) {
         }
         return;
       }
-      const status = ['error', 'no-progress'].includes(result.status) ? 'find.earlierError' : 'find.earlierLimited';
+      const status = result.status === 'inherited-folded' ? 'find.inheritedFolded'
+        : ['error', 'no-progress'].includes(result.status) ? 'find.earlierError' : 'find.earlierLimited';
       patchState({ earlierStatus: status });
     } finally {
       if (earlierRun === run) earlierRun = null;
@@ -5137,7 +5176,16 @@ DCS.startFindBar = function startFindBar(ctx) {
     observedRegion = region;
     if (dcsVirtualFlow(flow)) {
       const { conversationSource } = dcsReadHistoryWindow(ctx, currentSessionId());
+      let folded = conversationSource?.getSnapshot()?.inheritedHistoryFolded === true;
       stopChatObservation = conversationSource?.subscribe?.(() => {
+        const nextFolded = conversationSource.getSnapshot().inheritedHistoryFolded === true;
+        if (nextFolded !== folded) {
+          folded = nextFolded;
+          cancelEarlier({ reset: true });
+          dropHistoryMatches();
+          if (getState().status !== 'jumping') scheduleRescan(0);
+          return;
+        }
         if (activeFlow() !== flow) {
           dropHistoryMatches();
           return;
@@ -5600,7 +5648,7 @@ DCS.startFindBar = function startFindBar(ctx) {
         }
         const history = dcsReadHistoryWindow(ctx, token.sessionId);
         const coverage = jumpCoverage(token, history);
-        if (coverage === 'unavailable' || coverage === 'invalidated') {
+        if (coverage === 'unavailable' || coverage === 'invalidated' || coverage === 'inherited-folded') {
           finish({ ok: false, reason: coverage });
           return;
         }
@@ -6291,10 +6339,11 @@ DCS.startFindBar = function startFindBar(ctx) {
       const historyMessage = historyViewMessage();
       if (historyMessage || reason === 'unavailable' || reason === 'invalidated') {
         showToast({ text: t(historyMessage || 'find.historyUnavailable'), tone: 'error' });
-      } else if (reason === 'folded') {
-        patchState({ message: result.fallbackKey, messageParams: null, currentIndex: -1 });
+      } else if (reason === 'folded' || reason === 'inherited-folded') {
+        const key = reason === 'inherited-folded' ? 'find.inheritedFolded' : result.fallbackKey;
+        patchState({ message: key, messageParams: null, currentIndex: -1 });
         paintHighlights(currentRecords, null);
-        showToast({ text: t(result.fallbackKey), tone: 'info' });
+        showToast({ text: t(key), tone: 'info' });
       } else if (token.loadResult?.error) {
         showToast({ text: t('find.failed', { message: errorText(token.loadResult.error) }), tone: 'error' });
       } else if (['error', 'no-progress', 'busy', 'cached', 'not-ready', 'older', 'ahead', 'timeout'].includes(reason)) {
@@ -6439,6 +6488,10 @@ DCS.startFindBar = function startFindBar(ctx) {
       if (!tokenActive(token)) return;
       if (!flowReady) {
         applyJumpResult(token, { ok: false, reason: 'timeout' }, hit);
+        return;
+      }
+      if (jumpCoverage(token) === 'inherited-folded') {
+        applyJumpResult(token, { ok: false, reason: 'inherited-folded' }, hit);
         return;
       }
       const needleSet = await buildNeedles(hit, token).catch(() => emptyNeedleSet());
@@ -6605,13 +6658,28 @@ DCS.startFindBar = function startFindBar(ctx) {
     return !dialog.contains(barElement);
   }
 
+  // Capture runs before native preview and editor shortcuts. Only claim keys
+  // from the main transcript or its find bar. A body target is normal after
+  // clicking non-focusable message text.
+  function ownsFindKey(event) {
+    const target = event.composedPath?.()[0] ?? event.target ?? document.activeElement;
+    if (target && (target === inputElement || (target.nodeType && barElement?.contains(target)))) return true;
+    if (ctx.layout.panelInfo.getSnapshot().activePanelId != null) return false;
+    const sessionId = currentSessionId();
+    if (!sessionId || !mountedFlow(sessionId)) return false;
+    if (!target || target === document || target === document.body || target === document.documentElement) return true;
+    const owner = target.closest?.('[data-conversation-session]');
+    return owner?.getAttribute('data-conversation-session') === sessionId
+      && owner.getAttribute('data-conversation-variant') !== 'embedded';
+  }
+
   function onKeydown(event) {
     if (!event || event.defaultPrevented === true) return;
     if (event.isComposing === true || event.keyCode === 229) return;
 
     const mod = event.metaKey || event.ctrlKey;
     if (mod && !event.altKey && !event.shiftKey && (event.key === 'f' || event.key === 'F')) {
-      if (hasBlockingDialog()) return;
+      if (hasBlockingDialog() || !ownsFindKey(event)) return;
       event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
       if (!getState().open) {
@@ -6627,7 +6695,7 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (!getState().open) return;
 
     if (event.key === 'Escape') {
-      if (hasBlockingDialog()) return;
+      if (hasBlockingDialog() || !ownsFindKey(event)) return;
       event.preventDefault();
       if (typeof event.stopPropagation === 'function') event.stopPropagation();
       closeFindBar();

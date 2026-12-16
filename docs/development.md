@@ -52,7 +52,7 @@ DeepSeek Harness Web GUI 的会话全文搜索插件：**左侧栏全局搜索 +
 - 索引四类条目：`user`（用户提问）、`assistant`（助手正文，只取 text 块）、`tool`（工具调用参数 + 工具结果）、`thinking`（assistant 的 reasoning 块）。`system/message`、`developer/message` 与被压缩替换（replacement）的副本不入索引。
 - 每条索引记录：`sessionId`、`seq`、`turn`、`kind`、`surface`、`time`、规范化文本；`seq`/`turn`/`anchorSeq` 是定位依据。
 - 长期运行的搜索子进程负责查询、解码和持久化。缓存使用 `manifest.json` 与按会话分片的 JSON 文件。自动刷新只重解析、重写变化的分片，面板的“重建索引”会重新读取全部会话日志。
-- **子会话默认不参与搜索**：subagent 子会话无法作为主视图打开，点进去会跳错；它们仍入索引（可用 `includeSubagents=1` 显式查询），但默认结果只含能在侧栏打开的主会话。
+- 子代理和侧聊会话仍入索引，可以用 `includeSubagents=1` 显式查询。默认搜索仅返回可在主视图打开的会话，包括 `origin` 为 `rewind` 的会话。
 - 后台每 15 秒增量扫描一次会话目录；`/search` 前如距上次扫描超过 5 秒会先补扫，保证刚产生的消息可被搜到。
 - 当前语料规模（41 会话 / 11344 条 / 20.6M 字符）：全量首建约 1.4 秒，默认范围中文两字查询约 2–5 ms，全范围（含工具/思考）约 30–50 ms。
 
@@ -66,7 +66,9 @@ npm run test:sidebar -- "$SIDEBAR_ROOT" "$DSH_MODULES"
 
 默认的 `npm test` 不运行这项跨仓联测。手动入口缺参、缺少依赖或遇到不兼容的 bundle 时以非零状态退出。联测为合成日志创建临时 Home，启动真实搜索子进程，不连接正在使用的 Web 服务。
 
-联测在 VM 内暴露 Sidebar 的标签页工厂，调用 Side Chat 的 `onClose` 和宿主 `WorkspaceRegistry` 的归档、恢复方法。它用临时文件代替宿主存储，模拟浏览器事件、会话上下文和 `sidechatDispose`，不验证浏览器渲染或 Cordis 挂载。归档后，调用方提供的 `isAccessible` 过滤该会话，原索引仍保留消息。联测随后注入项目目录 `EIO`，验证恢复会话后仍能查到旧内容，解除故障并重建后能查到追加的消息。
+联测在 VM 内读取 Sidebar 的标签页工厂。旧版调用 Side Chat 的 `onClose`，模拟 `sidechatDispose`。0.35 版改由官方侧聊插件管理单个会话，联测确认侧聊入口没有关闭处理器，再显式调用 `WorkspaceRegistry` 归档。两条路径都用临时文件代替宿主存储，不验证浏览器渲染或 Cordis 挂载。
+
+归档后，调用方提供的 `isAccessible` 过滤该会话，原索引仍保留消息。联测随后注入项目目录 `EIO`，验证恢复会话后仍能查到旧内容，解除故障并重建后能查到追加的消息。
 
 ## 开发安装
 

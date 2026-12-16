@@ -403,9 +403,15 @@ const dcsApi = {
 /* ------------------------------- DOM helpers ------------------------------ */
 
 const dcsDom = {
-  /** All candidate transcript roots, in DOM order. */
+  /** Embedded chats can render the same Session as the main view. */
   flowCandidates() {
-    return Array.from(document.querySelectorAll('[data-slot="conversation.chat.flow"], [data-chat-flow]'));
+    return Array.from(document.querySelectorAll('[data-slot="conversation.chat.flow"], [data-chat-flow]'))
+      .filter(element => !element.closest('[data-conversation-variant="embedded"]'));
+  },
+
+  mainScroll() {
+    return document.querySelector('[data-conversation-variant="main"] [data-conversation-scroll]')
+      ?? dcsDom.flowRoot()?.closest('[data-conversation-scroll]');
   },
 
   /**
@@ -437,7 +443,7 @@ const dcsDom = {
 
   /** The scrollable conversation viewport that carries the transcript. */
   scrollRoot() {
-    const marked = document.querySelector('[data-conversation-scroll]');
+    const marked = dcsDom.mainScroll();
     if (marked) return marked;
     const flow = dcsDom.flowRoot();
     if (!flow) return null;
@@ -829,8 +835,8 @@ const dcsDom = {
    */
   conversationBox() {
     const candidates = [
-      document.querySelector('[data-conversation-scroll]'),
-      document.querySelector('[data-slot="conversation.view"]'),
+      dcsDom.mainScroll(),
+      document.querySelector('[data-conversation-variant="main"] [data-slot="conversation.view"]'),
       dcsDom.flowRoot(),
     ];
     for (const target of candidates) {
