@@ -14,6 +14,9 @@ dsh-conversation-search/
   client.js               # 构建产物：node build-client.mjs 生成（Lead 负责）
   client/src/10-shared.js # 共享运行时：DCS 命名空间（Lead 已写）
   client/src/20-search-panel.js  # 左侧栏搜索面板（impl-sidebar）
+  client/src/25-history-paging.js # Session / Conversation 历史读取与分页（impl-findbar）
+  client/src/27-virtual-chat.js   # 虚拟 Chat 的节点与座位读取（impl-findbar）
+  client/src/28-chat-navigation.js # Chat 自带导航服务的命中判定（impl-findbar）
   client/src/30-find-bar.js      # 对话内浮动查找条 + 跳转引擎（impl-findbar）
   client/src/90-apply.js  # 工厂 apply()（Lead 已写）
   build-client.mjs        # 把 client/src/*.js 按文件名字典序拼成 client.js（Lead 已写）
@@ -215,6 +218,13 @@ query：`sessionId`、`seq`。校验某条命中是否仍存在于索引/会话�
 ### 侧栏与定位事件
 
 1. `surface === 'shadowed'` 时提示目标已不在当前历史。其他命中先返回会话视图，必要时打开目标会话并等待它成为主视图。优先使用历史窗口中的目标节点。若未找到，按 `hit.anchorSeq ?? hit.seq` 检查主视图已加载范围，仅在目标更早且允许读取时调用 `loadThrough(seq)`。
-2. 虚拟 Chat 按序号和类型选择节点。目标行尚未挂载或位于折叠组内时，在目标所属的 `[data-chat-flow]` 或 `[data-chat-history-region]` 元素上派发冒泡的 `dsh:chat-reveal`。`detail` 包含 `key`、`sessionId`、`bindingId`、数字 `historyEpoch`、`signal` 和可选的 `groupPart`（`reasoning` 或 `response`），不携带查询词或正文。
-3. Core 负责打开外层分组、挂载目标。插件核对 `data-chat-node-key`、`data-chat-reading-seq` 和 `data-chat-anchor-key`。分开的思考行使用 `JSON.stringify([key, 'reasoning'])`，回复行使用原键。同一节点内用原始块索引区分思考段落，用 `data-chat-call-id` 区分工具子调用。仅展开目标详情，依次调整内层滚动区域和会话视口，使高亮可见。工具预览缺少全文时可定位到工具行并提示打开详情。
-4. 切换会话、替换 binding、历史代次变化、撤权、取消或关闭查找条时中止待处理的定位。已经发出的历史加载可能在后台完成，迟到的结果不能重新滚动或高亮。
+2. 已加载范围覆盖目标后，`28-chat-navigation.js` 先判定这次命中能否通过 Chat 自带的 `chatNavigation` 服务精确表达，再决定走哪条定位路径；判定只做一次，之后不再改道。
+3. 精确表达的条件：可选服务 `ctx.get('chatNavigation')` 存在、目标会话的 `variant === 'main'` 视图唯一且同时拥有主视图与已打开历史窗口这两个 transcript 根、恰好一个节点命名该命中，且该节点可见、持久位置是非负整数、携带命中类型读取的内容（助手命中需有回复，思考命中需有思考正文）。工具命中只由该行自身的子调用块按 `hit.seq` 命名，并且该序号上不能有两个不同 `callId` 的子调用；其他命中只由节点的持久位置命名，锚点不参与命名。用户命中用 `user`/`steering` 节点，助手与思考命中用 `assistant-step` 节点，工具命中用 `tool-call` 节点。`surface === 'log-only'`、类型不在四类之内、命中落在两个节点上、节点隐藏或仍在运行时不可精确表达。
+4. 可以精确表达时，插件向该视图的 `seek(target, signal)` 发一次请求：`target` 为 `{ sessionId, seq, key, part? }`，`seq` 是节点自身的持久位置（`readingSeq`，缺省时取 `anchorSeq`），`key` 是节点键，`part` 只在思考命中时取 `reasoning`。命中自身的序号只用于挑选节点和节点内的分段，不写进 `target.seq`；`turn` 是轮次编号，不作为 `turnSeq` 传入。
+5. 请求发出后不再派发 `dsh:chat-reveal`，也不再执行原有定位。视图返回 `null`、抛错或一直不返回时，本次定位按既有失败语义结束（`find.notFound` / `find.historyRetry`），不回退到旧路径。
+6. 视图返回确认行后、展开详情前，以及最终高亮前，插件都要复核这次放置是否仍然成立：目标会话仍是主视图、应答的那个视图对象仍被服务发布、确认行仍连接且仍属于该视图、`data-chat-node-key` 与 `data-chat-reading-seq` 仍等于请求命名值、授权节点存储仍发布该节点且可见、持久位置未变、工具命中仍由同一 `callId` 的子调用命名。任一项失效即结束本次定位：查找条回到空闲，不提示失败、不派发旧事件、不发落地通知。
+7. 复核通过后，插件只展开该行自身的折叠详情，核对索引文本是否已渲染。工具命中只解析到请求命名的那个子调用，同文兄弟不替代它。实际高亮落地时在确认行上派发一次冒泡的 `dsh:chat-search-landed`；Chat 通过该服务放置行时自身不发这个事件。定位滚动只走 `DCS.dom.revealRange`，不再触发第二次定位。
+8. 两个授权节点存储（已打开历史窗口、主视图）都没有发布节点时，插件只继续等待，不派发 `dsh:chat-reveal`、不滚动；超过 `FIND_SEEK_PLAN_BUDGET_MS` 后改走旧路径。存储已发布但没有节点命中、命中落在两个节点上、节点隐藏或仍在运行时，直接走旧路径，从不调用该服务。
+9. 没有 `chatNavigation` 服务的旧 Core 只走旧路径：虚拟 Chat 按序号和类型选择节点。目标行尚未挂载或位于折叠组内时，在目标所属的 `[data-chat-flow]` 或 `[data-chat-history-region]` 元素上派发冒泡的 `dsh:chat-reveal`。`detail` 包含 `key`、`sessionId`、`bindingId`、数字 `historyEpoch`、`signal` 和可选的 `groupPart`（`reasoning` 或 `response`），不携带查询词或正文。
+10. Core 负责打开外层分组、挂载目标。插件核对 `data-chat-node-key`、`data-chat-reading-seq` 和 `data-chat-anchor-key`。分开的思考行使用 `JSON.stringify([key, 'reasoning'])`，回复行使用原键。同一节点内用原始块索引区分思考段落，用 `data-chat-call-id` 区分工具子调用。仅展开目标详情，依次调整内层滚动区域和会话视口，使高亮可见。工具预览缺少全文时可定位到工具行并提示打开详情。
+11. 切换会话、替换 binding、历史代次变化、撤权、取消或关闭查找条时中止待处理的定位。已经发出的历史加载可能在后台完成，迟到的结果不能重新滚动或高亮。

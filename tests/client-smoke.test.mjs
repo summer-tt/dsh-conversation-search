@@ -40,6 +40,7 @@ function createElement(tagName) {
     dataset: {},
     childNodes: [],
     children: [],
+    dispatchedEvents: [],
     attributes: {},
     isConnected: true,
     classList: {
@@ -82,6 +83,10 @@ function createElement(tagName) {
     },
     addEventListener() {},
     removeEventListener() {},
+    dispatchEvent(event) {
+      this.dispatchedEvents.push(event)
+      return true
+    },
     querySelector() {
       return null
     },
@@ -308,6 +313,7 @@ function loadBundle({ fastJump = false } = {}) {
     source = source.replace('const FIND_TICK_MS = 350;', 'const FIND_TICK_MS = 5;')
       .replace('const FIND_LAND_TIMEOUT_MS = 12000;', 'const FIND_LAND_TIMEOUT_MS = 1000;')
       .replace('const FIND_STICK_MS = 900;', 'const FIND_STICK_MS = 15;')
+      .replace('const FIND_SEEK_PLAN_BUDGET_MS = 2000;', 'const FIND_SEEK_PLAN_BUDGET_MS = 400;')
   }
   const instrumented = source.replace(
     'return { inject, apply };',
@@ -395,6 +401,7 @@ function loadBundle({ fastJump = false } = {}) {
     },
     AbortController,
     AbortSignal,
+    Event,
     Intl,
     URL,
     URLSearchParams,
@@ -2448,4 +2455,438 @@ test('a rebuilt identical user node does not block the next page', async (t) => 
   previous()
   await waitForFind(() => bar.getState().matches[bar.getState().currentIndex]?.rowKey === 'older')
   assert.equal(requests, 2)
+})
+
+/* ---------------- Chat's own navigation service (client/src/28) ----------- */
+
+// One mounted main view places a named row through the plugin's own contract.
+// A request stays pending until the test answers it, so a row commits exactly
+// when the test decides, like a virtual Chat does.
+function withChatNavigation(fixture, options = {}) {
+  const { ctx, dom: { document } } = fixture
+  const flow = fixture.flow
+  const regionRoot = fixture.region
+  const root = document.createElement('div')
+  // The frame of a Chat view owns both of its transcript roots.
+  const owned = [flow, regionRoot].filter((element) => element && typeof element.contains === 'function')
+  root.contains = (element) => owned.some((owner) => owner === element || owner.contains(element))
+  const calls = []
+  let pending = null
+  const view = {
+    sessionId: 's', variant: 'main', root, scrollport: root,
+    pauseFollowing: () => () => {},
+    seek(target, signal) {
+      calls.push({ target, signal })
+      return new Promise((resolve) => { pending = { resolve, target } })
+    },
+  }
+  const views = [view]
+  // An embedded occurrence of the same session is published beside the main one.
+  if (options.embedded) views.push({ ...view, variant: 'embedded' })
+  if (options.embeddedOnly) views.splice(0, views.length, { ...view, variant: 'embedded' })
+  if (options.service !== false) {
+    ctx.get = (name) => (name === 'chatNavigation'
+      ? { getSnapshot: () => views, subscribe: () => () => {} }
+      : undefined)
+  }
+  // A rebinding registers a fresh view object for the same session and roots,
+  // exactly like a Chat view that remounts.
+  const rebind = () => {
+    const replacement = { ...view, seek: () => { rebinds.push(true); return Promise.resolve(null) } }
+    views.splice(0, views.length, replacement)
+    return replacement
+  }
+  const rebinds = []
+  const nodes = fixture.chat.nodes
+  const readNode = nodes.get.bind(nodes)
+  const overrides = new Map()
+  nodes.get = (key) => (overrides.has(key) ? overrides.get(key) : readNode(key))
+  /** Replace one Node in the authorized store, as a re-assembled page would. */
+  const replaceNode = (key, patch) => overrides.set(key, { ...readNode(key), ...patch })
+  /** Withdraw one Node from the authorized store. */
+  const withdrawNode = (key) => overrides.set(key, undefined)
+  // Chat places a row without its own landing notice, so the plugin sends the
+  // one notice on the row itself.
+  const landedOn = (row) => row.dispatchedEvents.filter((event) => event.type === 'dsh:chat-search-landed').length
+  const landedCount = () => [flow, regionRoot].filter(Boolean)
+    .flatMap((element) => element.querySelectorAll('*'))
+    .reduce((total, row) => total + landedOn(row), 0)
+  const answer = (row) => {
+    const request = pending
+    pending = null
+    request?.resolve(row)
+  }
+  return { ...fixture, view, calls, rebinds, rebind, replaceNode, withdrawNode, landedOn, landedCount, answer }
+}
+
+function chatNavigationFixture(t, options) {
+  return withChatNavigation(virtualChat(t), options)
+}
+
+// A hit outside the live window: history must be paged before any store can
+// name it, and only then may one request own the landing.
+function pagedNavigationFixture(t, options) {
+  const fixture = chatNavigationFixture(t, options)
+  const { user, publishPage, session } = fixture
+  user('later', 120, 'another needle here')
+  session.loadThrough = (seq) => {
+    user('target', seq, 'the indexed needle')
+    publishPage(seq)
+  }
+  return fixture
+}
+
+const indexedNeedleHit = { sessionId: 's', seq: 50, turn: 1, kind: 'user',
+  query: 'needle', snippet: 'the indexed needle', matchStart: 12, matchLength: 6 }
+
+test('a covered hit outside the live window is placed by Chat and notifies landing once', async (t) => {
+  const { bar, calls, landedOn, landedCount, requests, answer, mount } = pagedNavigationFixture(t)
+  const jump = bar.jumpToHit(indexedNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  assert.equal(requests.length, 0, 'the legacy reveal event must not precede the request')
+  const { target } = calls[0]
+  assert.equal(target.sessionId, 's')
+  assert.equal(target.seq, 50)
+  assert.equal(target.key, 'target')
+  assert.equal(target.part, undefined, 'a user row names no part')
+  const row = mount('target', 'the indexed needle')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+  assert.equal(landedOn(row), 1, 'a placed row notifies landing exactly once')
+  assert.equal(landedCount(), 1, 'no other row notifies landing')
+  assert.equal(calls.length, 1, 'one request owns the landing')
+})
+
+test('a refused request ends the jump without the legacy path and without a landing notice', async (t) => {
+  const { bar, calls, landedCount, requests, answer } = pagedNavigationFixture(t)
+  const jump = bar.jumpToHit(indexedNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  answer(null)
+  await jump
+  assert.equal(calls.length, 1, 'a refusal must not retry through the service')
+  assert.equal(requests.length, 0, 'a refusal must not start the legacy reveal')
+  assert.equal(landedCount(), 0, 'a refusal must not notify landing')
+  assert.equal(bar.getState().status, 'not-found')
+  // The refusal reuses the existing not-found copy: no new user-visible wording.
+  assert.equal(bar.toastStore.getSnapshot().text, '该条已不在当前会话历史中')
+  assert.equal(bar.toastStore.getSnapshot().tone, 'error')
+})
+
+test('a cancelled request neither falls back nor notifies landing', async (t) => {
+  const { bar, calls, landedCount, requests } = pagedNavigationFixture(t)
+  const jump = bar.jumpToHit(indexedNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  bar.closeFindBar()
+  await jump
+  assert.equal(requests.length, 0, 'a cancelled request must not start the legacy reveal')
+  assert.equal(landedCount(), 0, 'a cancelled request must not notify landing')
+  assert.equal(bar.getState().status, 'idle')
+})
+
+test('an older Core without the navigation service keeps the legacy path', async (t) => {
+  const { bar, calls, requests, mount } = pagedNavigationFixture(t, { service: false })
+  const jump = bar.jumpToHit(indexedNeedleHit)
+  await waitForFind(() => requests.length > 0)
+  assert.equal(calls.length, 0, 'no service means no request')
+  const row = mount('target', 'the indexed needle')
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+test('two same-text rows are told apart by the requested key', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, user } = chatNavigationFixture(t)
+  user('first', 100, 'the same needle text')
+  user('second', 120, 'the same needle text')
+  const hit = { sessionId: 's', seq: 120, turn: 2, kind: 'user',
+    query: 'needle', snippet: 'the same needle text', matchStart: 9, matchLength: 6 }
+  const refused = bar.jumpToHit(hit)
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.key, 'second', 'the request names the hit, never a look-alike row')
+  // A confirmed row that is not the requested one is not a landing at all.
+  answer(mount('first', 'the same needle text'))
+  await refused
+  assert.equal(bar.getState().status, 'idle', 'the jump ends quietly instead of landing on a look-alike')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a look-alike row must not notify landing')
+  const row = mount('second', 'the same needle text')
+  const landed = bar.jumpToHit(hit)
+  await waitForFind(() => calls.length > 1)
+  answer(row)
+  await landed
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+test('a hit the opened detached region already names is placed inside that region', async (t) => {
+  const { bar, calls, landedOn, answer, mountRegion } = withChatNavigation(withHistoryRegion(t))
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 70, turn: 1, kind: 'user',
+    query: 'needle', snippet: 'historic needle', matchStart: 9, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.key, 'old', 'the region names the hit before the live window')
+  assert.equal(calls[0].target.seq, 70)
+  const row = mountRegion('old')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+  assert.equal(landedOn(row), 1)
+})
+
+test('a tool hit names its row by its own sub-call sequence', async (t) => {
+  const { bar, calls, answer, current, clicks, details } = withChatNavigation(nestedBashCalls(t))
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 127, anchorSeq: 120, turn: 2, kind: 'tool',
+    query: 'needle', snippet: 'output needle', matchStart: 7, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  // The request carries the row's own durable position; the hit sequence only
+  // selects the sub-call inside it.
+  assert.equal(calls[0].target.key, 'tool')
+  assert.equal(calls[0].target.seq, 120)
+  answer(details[0].owner.parentElement)
+  await jump
+  assert.deepEqual(clicks, ['target'], 'only the indexed sub-call is opened')
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(current()?.startContainer, details[2].node)
+})
+
+test('a hit no authorized store can name exactly never reaches the navigation service', async (t) => {
+  const { bar, calls, requests, chat, user, add } = chatNavigationFixture(t)
+  user('duplicate-a', 100, 'duplicate needle')
+  user('duplicate-b', 100, 'duplicate needle')
+  add('running', 130, 'assistant-step', { status: 'running', blocks: [{ kind: 'text', text: 'running needle' }] })
+  // A row without a durable position can only be named by its anchor.
+  chat.nodes.get('running').readingSeq = null
+  for (const hit of [
+    { sessionId: 's', seq: 100, turn: 2, kind: 'user', query: 'needle', snippet: 'duplicate needle' },
+    { sessionId: 's', seq: 130, turn: 2, kind: 'assistant', query: 'needle', snippet: 'running needle' },
+  ]) {
+    const before = requests.length
+    const jump = bar.jumpToHit(hit)
+    await waitForFind(() => requests.length > before)
+    bar.closeFindBar()
+    await jump
+  }
+  assert.equal(calls.length, 0, 'an ambiguous or still-running hit is never requested')
+})
+
+test('a store that has published no Nodes yet is waited out without the legacy path', async (t) => {
+  const { bar, calls, requests, answer, mount, ctx, user } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const { views } = ctx.uiConversation.binding(ctx.sessions.binding('s')).snapshot.getSnapshot()
+  const published = views.get
+  views.get = () => undefined
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 120, turn: 2, kind: 'user',
+    query: 'needle', snippet: 'the indexed needle', matchStart: 12, matchLength: 6 })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(calls.length, 0, 'no request while no authorized store can name the hit')
+  assert.equal(requests.length, 0, 'the legacy reveal must not start while the store settles')
+  views.get = published
+  await waitForFind(() => calls.length > 0)
+  assert.equal(requests.length, 0, 'the settled store is still placed by Chat alone')
+  assert.equal(calls[0].target.key, 'target')
+  const row = mount('target', 'the indexed needle')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+/* --------- a confirmed placement is re-checked before it lands ---------- */
+
+const liveNeedleHit = { sessionId: 's', seq: 120, turn: 2, kind: 'user',
+  query: 'needle', snippet: 'the indexed needle', matchStart: 12, matchLength: 6 }
+
+test('a view that rebinds while the jump waits ends it without landing on the stale row', async (t) => {
+  const { bar, calls, rebind, rebinds, landedCount, requests, answer, mount, user } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  const row = mount('target', 'the indexed needle')
+  // The same session and roots are published again by a fresh view object while
+  // the old view's row is still connected.
+  rebind()
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'idle', 'a rebinding ends the jump quietly')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a stale row must not notify landing')
+  assert.deepEqual(rebinds, [], 'the replacement view must not inherit the old request')
+})
+
+// The anchor still names the hit, so only the durable position the request
+// carried tells the moved Node apart from the placed one.
+test('a Node whose durable position changed while the jump waited is no longer a landing', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, replaceNode, user } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.seq, 120)
+  const row = mount('target', 'the indexed needle')
+  replaceNode('target', { readingSeq: 121 })
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'idle', 'the row no longer names the hit')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a moved row must not notify landing')
+})
+
+test('a confirmed row whose own sequence no longer matches the request is not a landing', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, user } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  const row = mount('target', 'the indexed needle')
+  // The store still publishes the Node, but the row Chat confirmed now carries
+  // another reading sequence.
+  row.dataset.chatReadingSeq = '121'
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'idle', 'the confirmed row is not the requested one')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a mismatched row must not notify landing')
+})
+
+test('a confirmed row outside the answering view is not a landing', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, user, flow } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  const row = mount('target', 'the indexed needle')
+  // The row is still connected, but no longer inside the view that answered.
+  const previous = flow.contains
+  flow.contains = (element) => element === row ? false : previous(element)
+  answer(row)
+  await jump
+  flow.contains = previous
+  assert.equal(bar.getState().status, 'idle', 'a row outside the answering view is not a landing')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a detached row must not notify landing')
+})
+
+test('an embedded occurrence of the same session never answers the request', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, user } = chatNavigationFixture(t, { embeddedOnly: true })
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => requests.length > 0)
+  assert.equal(calls.length, 0, 'only a main view may place a jump')
+  const row = mount('target', 'the indexed needle')
+  await jump
+  assert.equal(bar.getState().status, 'landed', 'the legacy path still lands it')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+  assert.equal(landedCount(), 0)
+})
+
+test('a main view beside an embedded occurrence of the same session still answers', async (t) => {
+  const { bar, calls, requests, answer, mount, user } = chatNavigationFixture(t, { embedded: true })
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls.length, 1, 'exactly one main view is selected')
+  assert.equal(requests.length, 0)
+  const row = mount('target', 'the indexed needle')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+test('a streamed answer that settled at another sequence is requested by its durable position', async (t) => {
+  const { bar, calls, answer, mount, add, chat } = chatNavigationFixture(t)
+  // A live window row keeps its streaming anchor while its durable position is
+  // the settled message sequence; only the latter may name the request.
+  add('step', 100, 'assistant-step', {
+    status: 'settled', blocks: [{ kind: 'text', text: 'the indexed needle' }],
+  })
+  const node = chat.nodes.get('step')
+  node.anchorSeq = 95
+  node.readingSeq = 100
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 100, turn: 2, kind: 'assistant',
+    query: 'needle', snippet: 'the indexed needle', matchStart: 12, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.seq, 100, 'the settled position, not the streaming anchor')
+  assert.equal(calls[0].target.key, 'step')
+  assert.equal(calls[0].target.part, 'response')
+  const row = mount('step', 'the indexed needle', 'response')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+test('a folded reasoning part is requested by its own part and lands once its text renders', async (t) => {
+  const { bar, calls, landedOn, requests, answer, mount, clicks, details } = withChatNavigation(multipleReasons(t))
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 120, turn: 2, kind: 'thinking',
+    query: 'needle', snippet: 'second needle', matchStart: 7, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.part, 'reasoning', 'a thinking hit names its own part')
+  assert.equal(requests.length, 0)
+  const row = details[0].owner.parentElement
+  answer(row)
+  await jump
+  assert.deepEqual(clicks, ['two'], 'only the indexed reasoning block is opened')
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(landedOn(row), 1)
+})
+
+test('a hit inside a Turn longer than one page is paged first and never carries a turn sequence', async (t) => {
+  const { bar, calls, requests, answer, mount, user, publishPage, session } = chatNavigationFixture(t)
+  user('later', 600, 'another needle here')
+  // The hit sits deep inside one long Turn: the window must be paged before any
+  // store can name it, and the request carries no turn-sequence prefix.
+  const loads = []
+  session.loadThrough = (seq) => {
+    loads.push(seq)
+    user('target', seq, 'the indexed needle')
+    publishPage(seq)
+  }
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 50, turn: 1, kind: 'user',
+    query: 'needle', snippet: 'the indexed needle', matchStart: 12, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  assert.deepEqual(loads, [50], 'the authorized paging loaded the exact target')
+  assert.equal(requests.length, 0, 'no legacy reveal preceded the request')
+  // A turn number is not a durable event sequence, so it must not reach the target.
+  assert.equal(calls[0].target.turnSeq, undefined)
+  assert.equal(calls[0].target.seq, 50)
+  assert.equal(calls[0].target.key, 'target')
+  const row = mount('target', 'the indexed needle')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'landed')
+  assert.equal(bar.getState().matches[bar.getState().currentIndex]?.row, row)
+})
+
+test('a Node withdrawn from the authorized store ends the jump instead of using the planned copy', async (t) => {
+  const { bar, calls, landedCount, requests, answer, mount, withdrawNode, user } = chatNavigationFixture(t)
+  user('target', 120, 'the indexed needle')
+  const jump = bar.jumpToHit(liveNeedleHit)
+  await waitForFind(() => calls.length > 0)
+  const row = mount('target', 'the indexed needle')
+  withdrawNode('target')
+  answer(row)
+  await jump
+  assert.equal(bar.getState().status, 'idle', 'a withdrawn Node is not a landing')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a withdrawn Node must not notify landing')
+})
+
+test('a tool sub-call replaced by a same-text sibling is no longer the indexed hit', async (t) => {
+  const { bar, calls, landedCount, requests, answer, clicks, details, chat, replaceNode } =
+    withChatNavigation(nestedBashCalls(t))
+  const jump = bar.jumpToHit({ sessionId: 's', seq: 127, anchorSeq: 120, turn: 2, kind: 'tool',
+    query: 'needle', snippet: 'output needle', matchStart: 7, matchLength: 6 })
+  await waitForFind(() => calls.length > 0)
+  assert.equal(calls[0].target.key, 'tool')
+  // The authorized store now names the hit's sequence by another call id whose
+  // text is identical, while the confirmed row still shows the old sub-call.
+  const root = chat.nodes.get('tool').data.root
+  replaceNode('tool', { data: { root: { ...root,
+    subCalls: root.subCalls.map((call) => (call.seq === 127 ? { ...call, callId: 'other' } : call)) } } })
+  answer(details[0].owner.parentElement)
+  await jump
+  assert.equal(bar.getState().status, 'idle', 'a same-text sibling is not the indexed sub-call')
+  assert.deepEqual(clicks, [], 'no sibling disclosure may be opened')
+  assert.equal(requests.length, 0, 'the legacy reveal must not stand in for it')
+  assert.equal(landedCount(), 0, 'a replaced sub-call must not notify landing')
 })

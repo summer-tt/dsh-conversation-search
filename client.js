@@ -3015,6 +3015,221 @@ function dcsOpenChatDetail(row, target, clicked) {
   return true;
 }
 
+    /* ===== client/src/28-chat-navigation.js ===== */
+/* ------------------------------------------------------------------------- *
+ * dsh-conversation-search — client part 28: Chat's own navigation service.
+ *
+ * Chat publishes one optional `chatNavigation` Client service that lists its
+ * mounted views; a view places the exact row an indexed hit names and returns
+ * the confirmed row. This part only decides, before any request is sent,
+ * whether one hit can be expressed exactly through that service:
+ *
+ *  - `legacy`: the hit cannot be expressed (no service, no single owning view,
+ *    a row that exists only in the log, or a Node that names the hit but cannot
+ *    be placed exactly). The caller keeps its own path and never calls the service.
+ *  - `absent`: this store is published but names no Node at the hit's sequence.
+ *  - `wait`: this store has published no Nodes yet. The caller waits a bounded
+ *    number of ticks without revealing or scrolling, so no legacy jump
+ *    precedes the request.
+ *  - `new`: the exact keyed target and the Node that names it.
+ *
+ * A keyed request is resolved by Chat against the durable coordinate of the
+ * row (`readingSeq`, or `anchorSeq` while a row has none), so the target
+ * carries that coordinate and the hit's own sequence only selects the Node.
+ * ------------------------------------------------------------------------- */
+
+/** The optional Client service listing Chat's mounted views. */
+function dcsChatNavigationService(ctx) {
+  try {
+    const service = typeof ctx?.get === 'function' ? ctx.get('chatNavigation') : undefined;
+    return service && typeof service.getSnapshot === 'function' && typeof service.subscribe === 'function'
+      ? service : null;
+  } catch (error) {
+    DCS.log.debug('chatNavigation is unavailable', error);
+    return null;
+  }
+}
+
+/**
+ * The one mounted main view of `sessionId` that owns every given transcript root.
+ * @param {object} service the `chatNavigation` service.
+ * @param {string} sessionId session the jump targets.
+ * @param {Array<Element|undefined>} elements transcript roots (live flow, history region) the jump works on.
+ * @returns {object|null} the view, or null when the service cannot name exactly one.
+ */
+function dcsChatNavigationView(service, sessionId, elements) {
+  let views;
+  try {
+    views = service.getSnapshot();
+  } catch (error) {
+    DCS.log.debug('chatNavigation snapshot failed', error);
+    return null;
+  }
+  if (!views || typeof views.length !== 'number') return null;
+  const candidates = [];
+  for (const view of views) {
+    if (!view || view.sessionId !== sessionId || view.variant !== 'main') continue;
+    if (typeof view.seek !== 'function' || typeof view.pauseFollowing !== 'function') continue;
+    const root = view.root;
+    if (!root || typeof root.contains !== 'function') continue;
+    if (!elements.every((element) => !element || root.contains(element))) continue;
+    candidates.push(view);
+  }
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+/**
+ * Whether the exact view that answered a request is still published by the service.
+ * A rebinding registers a new view object, so identity tells the two apart.
+ * @param {object} service the `chatNavigation` service.
+ * @param {object} view the view one request was sent to.
+ * @returns {boolean} whether that same view is still mounted.
+ */
+function dcsChatNavigationStillMounted(service, view) {
+  let views;
+  try {
+    views = service.getSnapshot();
+  } catch (error) {
+    DCS.log.debug('chatNavigation snapshot failed', error);
+    return false;
+  }
+  if (!views || typeof views.length !== 'number') return false;
+  for (const candidate of views) {
+    if (candidate === view) return true;
+  }
+  return false;
+}
+
+/** A durable event position an exact request may name. */
+function dcsChatSeekSeq(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** The coordinate a non-pending request must equal: the settled row position, or its anchor. */
+function dcsChatSeekSequence(node) {
+  return node.readingSeq === undefined ? node.anchorSeq : node.readingSeq;
+}
+
+/** Whether an Assistant Node carries user-facing reply content, as Chat segments it. */
+function dcsChatSeekHasReply(node) {
+  if (node.kind !== 'assistant-step' || !Array.isArray(node.data?.blocks)) return false;
+  return node.data.blocks.some((block) => {
+    if (!block || block.kind === 'reasoning' || block.kind === 'tool-call') return false;
+    return block.kind === 'text' ? String(block.text ?? '').trim() !== '' : true;
+  });
+}
+
+/** Whether an Assistant Node carries reasoning the search itself reads as rendered text. */
+function dcsChatSeekHasReasoning(node) {
+  if (node.kind !== 'assistant-step' || !Array.isArray(node.data?.blocks)) return false;
+  return node.data.blocks.some((block) => block && block.kind === 'reasoning'
+    && dcsReasoningBody(String(block.text ?? '')).trim() !== '');
+}
+
+/**
+ * The call id of the Tool sub-call of `node` that sits at the durable sequence `seq`.
+ * @param {object} node one Chat Node.
+ * @param {number} seq durable sequence of an indexed Tool hit.
+ * @returns {string|null|undefined} the sub-call's call id, `null` when two different
+ *   sub-calls share `seq`, and `undefined` when this row's own blocks do not name `seq`.
+ */
+function dcsChatSeekToolCallId(node, seq) {
+  if (node.kind !== 'tool-call' || !node.data?.root) return undefined;
+  let found;
+  let ambiguous = false;
+  for (const block of dcsToolBlocks(node.data.root)) {
+    if (!block || block.seq !== seq || typeof block.callId !== 'string' || block.callId === '') continue;
+    if (found !== undefined && found !== block.callId) ambiguous = true;
+    found = block.callId;
+  }
+  return ambiguous ? null : found;
+}
+
+/**
+ * Classify one indexed hit against one authorized Chat node store.
+ *
+ * A Tool hit is named only by one of a row's own sub-call blocks at the hit's
+ * sequence; any other hit is named only by a Node's durable position, which is
+ * the coordinate Chat resolves a keyed request by. Exactly one Node must name
+ * it, and that Node must be placeable exactly: visible, with a durable integer
+ * position, and carrying the content the hit's kind reads.
+ * @param {object} hit indexed hit (`seq`, `kind`, `surface`).
+ * @param {object} chat authorized node store (`order`, `nodes.get`).
+ * @param {string} sessionId session the jump targets.
+ * @returns {{mode: 'legacy'|'absent'|'wait'}|{mode: 'new', target: object, node: object,
+ *   groupPart: 'reasoning'|'response'|undefined, callId: string|undefined}}
+ */
+function dcsChatSeekPlan(hit, chat, sessionId) {
+  const seq = dcsChatSeekSeq(hit && hit.seq);
+  if (seq === null || typeof sessionId !== 'string' || sessionId === '') return { mode: 'legacy' };
+  // A row that never reached the transcript has no exact address in any store.
+  if (hit && hit.surface === 'log-only') return { mode: 'legacy' };
+  const kind = hit && hit.kind;
+  // The Node kinds one indexed kind can be expressed through.
+  const kinds = kind === 'user' ? ['user', 'steering']
+    : kind === 'assistant' || kind === 'thinking' ? ['assistant-step']
+    : kind === 'tool' ? ['tool-call'] : null;
+  if (kinds === null) return { mode: 'legacy' };
+  if (!chat || !Array.isArray(chat.order) || typeof chat.nodes?.get !== 'function') return { mode: 'wait' };
+
+  let named = 0;
+  let exact = null;
+  for (const key of chat.order) {
+    const node = chat.nodes.get(key);
+    if (!node) continue;
+    const coordinate = dcsChatSeekSequence(node);
+    const callId = kind === 'tool' ? dcsChatSeekToolCallId(node, seq) : undefined;
+    // A running row has no durable position yet, so nothing can name it exactly.
+    if (kind === 'tool' ? callId === undefined : coordinate !== seq) continue;
+    named += 1;
+    if (exact !== null || callId === null || !kinds.includes(node.kind)) continue;
+    if (node.visibility !== 'visible' || dcsChatSeekSeq(coordinate) === null) continue;
+    const groupPart = kind === 'thinking' ? 'reasoning' : kind === 'assistant' ? 'response' : undefined;
+    if (kind === 'assistant' && !dcsChatSeekHasReply(node)) continue;
+    if (kind === 'thinking' && !dcsChatSeekHasReasoning(node)) continue;
+    exact = { node, groupPart, callId };
+  }
+  if (named === 0) return { mode: 'absent' };
+  if (named !== 1 || exact === null) return { mode: 'legacy' };
+  const { node, groupPart, callId } = exact;
+  return {
+    mode: 'new',
+    node,
+    groupPart,
+    callId,
+    target: {
+      sessionId,
+      seq: dcsChatSeekSequence(node),
+      key: node.key,
+      ...(groupPart === undefined ? {} : { part: groupPart }),
+    },
+  };
+}
+
+/**
+ * Classify one hit against the stores Chat resolves a keyed request in, in that order.
+ * Chat resolves the same way: it tries the detached region first and then the
+ * live window, so a store that names the hit exactly wins wherever it sits, and
+ * a store that merely lacks the hit does not hide an exact one behind it.
+ * @param {object} hit indexed hit.
+ * @param {string} sessionId session the jump targets.
+ * @param {Array<object|undefined>} stores mounted history region first, then the live window.
+ * @returns the first exact plan with the store that named it, or `{ mode: 'legacy' | 'wait' }`.
+ */
+function dcsChatSeekPlanIn(hit, sessionId, stores) {
+  let inexact = false;
+  let unpublished = false;
+  for (const chat of stores) {
+    const plan = dcsChatSeekPlan(hit, chat, sessionId);
+    if (plan.mode === 'new') return { ...plan, chat };
+    if (plan.mode === 'legacy') inexact = true;
+    else if (plan.mode === 'wait') unpublished = true;
+  }
+  // An inexact naming can never become exact by waiting; only an unpublished
+  // store can still name the hit.
+  return { mode: inexact || !unpublished ? 'legacy' : 'wait' };
+}
+
     /* ===== client/src/30-find-bar.js ===== */
 /* ------------------------------------------------------------------------- *
  * dsh-conversation-search — client part 30: in-conversation find bar + jump.
@@ -3172,6 +3387,9 @@ const FIND_NEEDLE_MAX_CHARS = 120;
 
 /** Row cache for `/session` hit enrichment (snippets) used to build needles. */
 const FIND_NEEDLE_CACHE_LIMIT = 8;
+
+/** How long one covered jump may wait for the authorized store to name its hit exactly. */
+const FIND_SEEK_PLAN_BUDGET_MS = 2000;
 
 /** Collapsed-content expansion: hard budget, click cap, settle delay. */
 const FIND_EXPAND_BUDGET_MS = 4000;
@@ -5342,6 +5560,11 @@ DCS.startFindBar = function startFindBar(ctx) {
       loadResult: null,
       history: null,
       historyLoadStarted: false,
+      /** `null` until the first covered tick decides between Chat's navigation and the legacy path. */
+      seek: null,
+      /** Deadline of the bounded wait for an authorized store that can name the hit. */
+      seekWaitUntil: 0,
+      landedNotified: false,
       cancelHooks: new Set(),
       clear() {
         for (const timer of this.timers) {
@@ -5578,6 +5801,110 @@ DCS.startFindBar = function startFindBar(ctx) {
   }
 
   /**
+   * Decide once whether this jump is placed by Chat's own navigation service.
+   * The decision is taken once and never revisited: a request that Chat refuses
+   * ends the jump instead of starting the legacy one. Paging before that tick
+   * only loads history; it never reveals or scrolls.
+   * @returns `{ mode: 'legacy' | 'wait' }` or `{ mode: 'new', view, plan }`.
+   */
+  function planChatSeek(hit, token, history) {
+    const service = dcsChatNavigationService(ctx);
+    if (service === null) return { mode: 'legacy' };
+    if (currentSessionId() !== token.sessionId) return { mode: 'legacy' };
+    const flow = activeFlow();
+    if (!flow) return { mode: 'legacy' };
+    const region = dcsChatRegion(flow);
+    const view = dcsChatNavigationView(service, token.sessionId, [flow, region?.root]);
+    if (view === null) return { mode: 'legacy' };
+    const plan = dcsChatSeekPlanIn(hit, token.sessionId, [region?.chat, history.chat]);
+    if (plan.mode === 'new') return { mode: 'new', view, plan };
+    return { mode: plan.mode };
+  }
+
+  /**
+   * The exact row one confirmed placement still owns. The session, the very
+   * view object that answered, the mounted row, the authorized Node and the
+   * coordinates the request named must all still agree; any drift ends the jump
+   * instead of landing on a row that no longer names the hit.
+   * @returns the live Node instance, or null when the placement is no longer authorized.
+   */
+  function seekedPlacement(hit, plan, sessionId, view, row) {
+    if (currentSessionId() !== sessionId) return null;
+    const service = dcsChatNavigationService(ctx);
+    if (service === null || !dcsChatNavigationStillMounted(service, view)) return null;
+    const root = view.root;
+    if (!row.isConnected || typeof root?.contains !== 'function' || !root.contains(row)) return null;
+    if (row.dataset.chatNodeKey !== plan.node.key) return null;
+    const coordinate = dcsChatSeekSeq(dcsChatSeekSequence(plan.node));
+    if (coordinate === null || row.dataset.chatReadingSeq !== String(coordinate)) return null;
+    const region = dcsChatRegion(activeFlow());
+    const node = region?.chat?.nodes?.get?.(plan.node.key)
+      ?? dcsReadHistoryWindow(ctx, sessionId).chat?.nodes?.get?.(plan.node.key);
+    // A Node withdrawn from the authorized store is gone, never the cached plan copy.
+    if (!node || node.visibility !== 'visible' || dcsChatSeekSeq(dcsChatSeekSequence(node)) !== coordinate) return null;
+    // A Tool hit must still be named by the very sub-call the plan resolved.
+    if (hit.kind === 'tool' && dcsChatSeekToolCallId(node, hit.seq) !== plan.callId) return null;
+    return node;
+  }
+
+  /**
+   * The row part of one placed Node that carries the indexed occurrence. A Tool
+   * hit only ever resolves to the sub-call the plan named: a same-text sibling is
+   * never substituted for it.
+   */
+  function seekedPart(hit, needleSet, node, groupPart, callId) {
+    const state = getState();
+    const candidates = modelMatches(node, state, findScope(state))
+      .filter((record) => record.groupPart === groupPart);
+    if (hit.kind === 'tool') {
+      return candidates.find((record) => record.callSeq === hit.seq && record.callId === callId) ?? null;
+    }
+    const contextual = candidates.find((record) => needleSet.context
+      .some((needle) => normalizeForMatch(record.rawText).includes(needle)));
+    return contextual ?? candidates[0] ?? null;
+  }
+
+  /**
+   * Land the row Chat already confirmed: open only its own detail, then report
+   * whether the indexed text is rendered. A confirmed row is the landing, so a
+   * detail that never renders its text is reported, never re-requested through
+   * the legacy path. It never substitutes another row.
+   * @returns the patrol result for `applyJumpResult`, or a refusal.
+   */
+  async function settleSeekedRow(hit, token, needleSet, seek, row) {
+    const { plan, view } = seek;
+    const clicked = new Set();
+    const deadline = Date.now() + FIND_EXPAND_BUDGET_MS;
+    for (;;) {
+      if (!tokenActive(token)) return { ok: false, reason: token.cancelled ? 'cancelled' : 'superseded' };
+      const node = seekedPlacement(hit, plan, token.sessionId, view, row);
+      // The placement stopped being authorized while the jump waited: the reader
+      // has moved on, so the jump ends quietly without the legacy path or a notice.
+      if (node === null) return { ok: false, reason: 'seek-invalidated' };
+      const expired = Date.now() >= deadline;
+      if (!row.childNodes.length) {
+        if (expired) return { ok: false, reason: 'not-found' };
+        await sleep(FIND_EXPAND_SETTLE_MS);
+        continue;
+      }
+      const part = seekedPart(hit, needleSet, node, plan.groupPart, plan.callId);
+      if (!expired && part && dcsOpenChatDetail(row, part, clicked)) {
+        await sleep(FIND_EXPAND_SETTLE_MS);
+        continue;
+      }
+      const matched = part !== null
+        && cachedRowMatches(row, getState(), findScope(getState()), part).length > 0;
+      if (matched || part === null || hit.kind === 'tool' || expired) {
+        token.virtual = { flow: activeFlow(), key: plan.node.key, node, groupPart: plan.groupPart,
+          part, clicked, requested: true, seeked: true };
+        return { ok: true, row, matched, virtual: true, seeked: true, view, plan,
+          expandFailed: !matched, suppressCurrentMatch: !matched };
+      }
+      await sleep(FIND_EXPAND_SETTLE_MS);
+    }
+  }
+
+  /**
    * Patrol-and-stick landing: the host snaps its scroll position back to the
    * tail after opening/paging, and React replaces row nodes on re-render, so a
    * single scroll does not survive. Re-find + re-land every tick until the row
@@ -5653,6 +5980,57 @@ DCS.startFindBar = function startFindBar(ctx) {
           return;
         }
         if (coverage === 'covered') {
+          if (token.seek === null) {
+            const planned = planChatSeek(hit, token, history);
+            if (planned.mode === 'wait') {
+              // The authorized store cannot name the hit yet. Nothing is revealed
+              // or scrolled while it settles, so no legacy jump precedes the request.
+              if (token.seekWaitUntil === 0) token.seekWaitUntil = Date.now() + FIND_SEEK_PLAN_BUDGET_MS;
+              if (Date.now() < token.seekWaitUntil) {
+                token.later(tick, FIND_TICK_MS);
+                return;
+              }
+              token.seek = { mode: 'legacy' };
+            } else {
+              token.seek = planned;
+            }
+          }
+          if (token.seek.mode === 'new') {
+            // One request owns the landing. While it is pending nothing else
+            // reveals, scrolls or re-lands, and a refusal ends the jump.
+            const { view, plan } = token.seek;
+            const signal = token.controller ? token.controller.signal : new AbortController().signal;
+            const refuse = (reason) => finish({ ok: false, reason });
+            // A request that never settles ends the jump too: the legacy path must not take over.
+            token.later(() => refuse('timeout'), Math.max(0, deadline - Date.now()));
+            let request;
+            try {
+              request = view.seek(plan.target, signal);
+            } catch (error) {
+              DCS.log.warn('chat navigation seek failed', error);
+              refuse('not-found');
+              return;
+            }
+            Promise.resolve(request).then(
+              (row) => {
+                if (finished) return;
+                if (!tokenActive(token)) { refuse(token.cancelled ? 'cancelled' : 'superseded'); return; }
+                if (yieldReason !== '') { refuse(yieldReason); return; }
+                // A refusal is Chat declining to place the row, not a stale view.
+                if (!row || !row.isConnected) { refuse('not-found'); return; }
+                settleSeekedRow(hit, token, needleSet, token.seek, row).then(finish, (error) => {
+                  DCS.log.warn('chat navigation landing failed', error);
+                  refuse('not-found');
+                });
+              },
+              (error) => {
+                if (finished) return;
+                DCS.log.warn('chat navigation seek failed', error);
+                refuse(tokenActive(token) ? 'not-found' : token.cancelled ? 'cancelled' : 'superseded');
+              },
+            );
+            return;
+          }
           const next = trackTargetRow(hit, needleSet, token, history);
           if (next?.folded) {
             finish({ ok: true, ...next });
@@ -6326,7 +6704,9 @@ DCS.startFindBar = function startFindBar(ctx) {
     if (!result || !result.ok) {
       const reason = result ? result.reason : 'timeout';
       if (reason === 'cancelled' || reason === 'superseded') return;
-      const yielded = reason === 'user' || reason === 'typing';
+      // A placement that lost its authorization ends like a yield: the bar returns
+      // to idle without a failure notice, because nothing failed for the reader.
+      const yielded = reason === 'user' || reason === 'typing' || reason === 'seek-invalidated';
       findBarStore.update((snapshot) => ({
         ...snapshot,
         status: yielded ? 'idle' : 'not-found',
@@ -6355,8 +6735,15 @@ DCS.startFindBar = function startFindBar(ctx) {
     }
 
     const flow = activeFlow();
-    if (!flow || jumpCoverage(token) !== 'covered' || !(token.region?.root ?? flow).contains(result.row)) {
-      applyJumpResult(token, { ok: false, reason: 'not-ready' }, hit);
+    // A row Chat placed is only still valid while its own view, session and
+    // authorized Node hold; the legacy path keeps its coverage check.
+    const authorized = result.seeked
+      ? seekedPlacement(hit, result.plan, token.sessionId, result.view, result.row) !== null
+      : jumpCoverage(token) === 'covered' && (token.region?.root ?? flow)?.contains?.(result.row) === true;
+    if (!flow || !authorized) {
+      // A placement that stopped being authorized while the jump settled is not
+      // a landing, and it ends quietly instead of reporting a failure.
+      applyJumpResult(token, { ok: false, reason: result.seeked ? 'seek-invalidated' : 'not-ready' }, hit);
       return;
     }
     findBarStore.update((snapshot) => ({
@@ -6413,19 +6800,34 @@ DCS.startFindBar = function startFindBar(ctx) {
     }
     findBarStore.update((current) => ({ ...current, message, messageParams }));
     paintHighlights(currentRecords, landingIndex >= 0 ? currentRecords[landingIndex] : null);
+    // A row Chat already placed never asks the legacy reveal path again: that
+    // path could mount a different row or emit its own landing notice.
+    const landRecord = (record) => (result.seeked
+      ? DCS.dom.revealRange(record.range ?? null, result.row, { align: 'top', recorrect: false })
+      : revealRecord(record, 'top'));
+    const landRow = () => (result.row
+      ? DCS.dom.revealRange(null, result.row, { align: 'top', recorrect: !result.seeked && !result.virtual })
+      : false);
     if (usedFallback) {
       // Land the row itself; when the row still exposes the original query,
       // reveal that occurrence at the top so the reader sees the preview text.
-      if (landingIndex >= 0) revealRecord(currentRecords[landingIndex], 'top');
-      else if (result.row) DCS.dom.revealRange(null, result.row, { align: 'top', recorrect: !result.virtual });
+      if (landingIndex >= 0) landRecord(currentRecords[landingIndex]);
+      else landRow();
       showToast({ text: t(fallbackKey), tone: 'info' });
     } else if (!result.matched) {
       showToast({ text: t('find.notFound'), tone: 'error' });
     } else if (landingIndex >= 0) {
       // Jump landing: the first visible line should be the matched text.
-      revealRecord(currentRecords[landingIndex], 'top');
-    } else if (result.row) {
-      DCS.dom.revealRange(null, result.row, { align: 'top', recorrect: !result.virtual });
+      landRecord(currentRecords[landingIndex]);
+    } else {
+      landRow();
+    }
+    // Chat places a requested row without its own landing notice, so the one
+    // notification the legacy reveal path emits is sent here, once, and only
+    // when the indexed text is actually highlighted.
+    if (result.seeked && landingIndex >= 0 && !token.landedNotified) {
+      token.landedNotified = true;
+      result.row.dispatchEvent(new Event('dsh:chat-search-landed', { bubbles: true }));
     }
     if (hit && typeof hit.title === 'string' && hit.title !== '') {
       DCS.log.debug('landed hit in session', hit.title);
@@ -6502,8 +6904,9 @@ DCS.startFindBar = function startFindBar(ctx) {
       // Collapsed thinking/tool content: after the history load settled, try
       // expanding the hit's turn before giving up on the exact text. The
       // trigger is the context needle's visibility (a same word in body text
-      // must not satisfy a reasoning/tool hit).
-      const settled = await maybeExpandJumpTarget(hit, token, needleSet, result);
+      // must not satisfy a reasoning/tool hit). A row Chat already placed owns
+      // its own disclosures, so the legacy expand/loose fallback never runs for it.
+      const settled = token.seek?.mode === 'new' ? result : await maybeExpandJumpTarget(hit, token, needleSet, result);
       if (!tokenActive(token)) return;
       applyJumpResult(token, settled, hit, needleSet);
     } catch (error) {
